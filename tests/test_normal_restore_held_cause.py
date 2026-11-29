@@ -12,9 +12,9 @@ keys: ``run_state`` ``restore_held``, ``message`` and ``restore_hold``. They nam
 held message and what the guardrail reported for it, and never a matched value or an identifier. Of the checked
 texts they hold only the role name of the held message, which is checked on its own.
 The cause is kept in the process that ran the restore, for the session that owns the run, until the next restore
-of that run starts. Controls pin what stays as it was: the texts the restore sends and their order, a hold without
-a verdict of the check, a restore that fails for another reason, a transient error, another session and a busy
-run.
+of that run starts. A status answer that says that the run has ended comes back as it is, without these keys.
+Controls pin what stays as it was: the texts the restore sends and their order, a hold without a verdict of the
+check, a restore that fails for another reason, a transient error, another session and a busy run.
 
 Scripted guardrail answers in the shape of the recorded native answer; no native API, model or network. The
 fixtures establish source behaviour, not native guardrail classification, native storage or a deployed run.
@@ -34,7 +34,15 @@ from types import SimpleNamespace
 import pytest
 from bedrock_agentcore.runtime.context import BedrockAgentCoreContext
 from botocore.exceptions import ClientError, ReadTimeoutError
-from normal_sft_cold_fixture import FIT_FINAL_TEXT, close, cloud_data, original_precommit, setup
+from normal_run_status_answers import job_ended, run_ended
+from normal_sft_cold_fixture import (
+    FIT_FINAL_TEXT,
+    close,
+    cloud_data,
+    original_precommit,
+    prepare_original_submission,
+    setup,
+)
 from test_input_admission_supplementary_characters import (
     CYCLE,
     GUARD,
@@ -658,6 +666,17 @@ def test_a_masked_completion_result_and_a_message_without_content_read_in_their_
         "The guardrail reported: personal-data entity NAME, action ANONYMIZED.",
     )
     assert "stored message" not in build(cause) and SFT_USE not in shown(cause, build(cause))
+    # A block and a check without a verdict on the completion result's own check name the same place.
+    result_only = {key: value for key, value in cause.items() if key != "guardrail_assessment"}
+    assert build({**result_only, "outcome": "BLOCKED", "reason": "NATIVE_BLOCKED"}) == said(
+        "The guardrail's input check blocked text in message 5 of 5 of the conversation being restored before"
+        " the conversation was loaded (user message with toolResult)."
+    )
+    assert build({**result_only, "outcome": "UNKNOWN", "reason": "TRANSPORT_UNKNOWN"}) == said(
+        "The guardrail's input check gave no usable verdict for text in message 5 of 5 of the conversation"
+        " being restored before the conversation was loaded (user message with toolResult; reason"
+        " TRANSPORT_UNKNOWN)."
+    )
     # A stored message without a content block is named by its role alone.
     messages = conversation()
     messages[1:1] = [{"role": "assistant", "content": []}, {"role": "user", "content": [{"text": "Go on."}]}]
@@ -1011,6 +1030,67 @@ def test_a_held_restore_names_its_cause_after_the_closed_failure_and_at_status(
     assert model.calls == 1 and work.native.requests == []
 
 
+# A made-up name of a fine-tuning job, as the status answers after the job carry one.
+ENDED_JOB = "declared-fine-tuning-job"
+# Four status answers that say that a run has ended, as the stored status read gives them after fine-tuning:
+# the final report of the worker that took over with a final response, with a held end and with the report that
+# the runtime writes after an error, and a failed job with the runtime's own end report.
+ENDED_ANSWERS = {
+    "final_response": lambda run_id: run_ended(run_id, ENDED_JOB, "tool_agent_turn"),
+    "held_end": lambda run_id: run_ended(run_id, ENDED_JOB, "input_admission_held"),
+    "error_end": lambda run_id: run_ended(run_id, ENDED_JOB, "original_sft_ended"),
+    "failed_job": lambda run_id: job_ended(
+        run_id, ENDED_JOB, "Failed", "job_ended", "original", ended_action="original_sft_ended"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ENDED_ANSWERS))
+def test_a_status_that_says_the_run_has_ended_is_left_as_it_is_after_a_held_restore(
+    normal_work, monkeypatch, case
+):
+    """The cause of a held restore describes the last restore of this process. It is never laid over an end."""
+    work, ports, model = normal_work
+    run_id, items, objects = selected_run(normal_work)
+    messages = conversation()
+    guard = ScriptedGuard(holds(messages[1], blocked_answer))
+    selected = inject_restore(monkeypatch, guard, messages=messages)
+    first = collect({"action": "resume_prompt_run", "run_id": run_id})
+    message = blocked_message(2, 4, "assistant", ["reasoningContent", "text", "toolUse"])
+    assert first[:2] == [restoring_state(run_id), failed_state(run_id)] and len(first) == 3
+    cause = first[2]["restore_hold"]
+    assert first[2] == held_answer(unavailable(run_id), message, cause)
+    status_request = {"action": "get_prompt_run_status", "run_id": run_id}
+    # Controls: an answer that names no end keeps the three keys of the hold. A job that has ended is not an
+    # ended run, and neither is the closed answer.
+    waiting = job_ended(run_id, ENDED_JOB, "Completed", "job_ended", "original")
+    status_reads(monkeypatch, waiting)
+    assert collect(status_request) == [held_answer(waiting, message, cause)]
+    status_reads(monkeypatch, unavailable(run_id))
+    assert collect(status_request) == [first[2]]
+    # The ended answer comes back as the stored status read gave it: its own three keys and none of the hold.
+    ended = ENDED_ANSWERS[case](run_id)
+    assert ended["run_state"] == "ended" and "restore_hold" not in ended
+    # The read hands out its own copy, so a change in place of the answer it gave fails the comparison.
+    status_reads(monkeypatch, copy.deepcopy(ended))
+    assert collect(status_request) == [ended]
+    # The function alone: nothing for the ended answer, the three keys for the same answer without its end.
+    with runtime._PROMPT_REPORT_LOCK:
+        hold = runtime._RESUME_WORKERS[run_id]["restore_hold"]
+    assert hold[1] == cause
+    assert runtime._restore_held_answer(ended, hold, hold[0]) is None
+    plain = {
+        key: value for key, value in ended.items() if key not in ("run_state", "ended_action", "message")
+    }
+    assert runtime._restore_held_answer(plain, hold, hold[0]) == held_answer(plain, message, cause)
+    # The cause is kept: a request inside the pause still names it and starts no restore.
+    assert collect({"action": "resume_prompt_run", "run_id": run_id}) == [failed_state(run_id), first[2]]
+    assert len(selected.built) == 1
+    # Nothing was written or discarded, no model was called and no job was submitted.
+    assert ports.items == items and ports.objects == objects
+    assert model.calls == 1 and work.native.requests == []
+
+
 def test_a_masked_message_and_a_check_without_a_verdict_read_in_their_own_words(normal_work, monkeypatch):
     run_id, _items, _objects = selected_run(normal_work)
     messages = conversation()
@@ -1313,9 +1393,10 @@ def record_of(state):
 
 
 def stored(state):
+    """Every row, the sha256 of every stored object of both object stores, the job counts and the model calls."""
     return (
         copy.deepcopy(state.ports.items),
-        {key: hashlib.sha256(raw).hexdigest() for key, raw in state.ports.objects.items()},
+        every_object(state),
         len(state.native.calls),
         len(state.native.processing),
         state.model.calls,
@@ -1414,9 +1495,12 @@ def test_a_run_held_at_its_restore_reads_its_cause_keeps_everything_and_continue
                 held_answer(unavailable(run_id), message, cause),
             ]
             assert (cause["message_position"], cause["message_count"]) == (position + 1, len(prefix) + 1)
-            # The second request inside the pause and the status request name the same cause.
+            # The second request inside the pause and the status request name the same cause. The status keeps
+            # its own answer under the three keys: the job has ended and no worker has taken the run over.
             assert await requested(resume_request) == first[1:]
-            assert await requested(status_request) == [first[2]]
+            job_arn = running["progress"]["native_job_arn"]
+            waiting = job_ended(run_id, job_arn, "Completed", "job_ended", "original")
+            assert await requested(status_request) == [held_answer(waiting, message, cause)]
             # Nothing was written or discarded: the run record, every stored object, the report, no job, no
             # model call. The run is still in its fine-tuning stage and has no report of a resumed worker.
             assert stored(state) == before
@@ -1450,8 +1534,10 @@ def test_a_run_held_at_its_restore_reads_its_cause_keeps_everything_and_continue
             )
             assert "resumed_report_checkpoint_ref" in record_of(state)
             assert len(state.native.calls) == before[2] and len(state.native.processing) == before[3]
-            # The cause is gone: the status answers as for every run in the fine-tuning stage.
-            assert await requested(status_request) == [unavailable(run_id)]
+            # The cause is gone: the status says that the run has ended, from its stored final report.
+            assert await requested(status_request) == [
+                run_ended(run_id, job_arn, terminal["response"]["action"])
+            ]
             assert await requested(resume_request) == [
                 {"event": "resume_state", "state": "completed", "run_id": run_id}
             ]
@@ -1530,9 +1616,12 @@ def test_a_restore_held_in_its_second_pass_keeps_the_completion_claim_and_the_ne
             assert after[1:] == before[1:]
             assert await requested(report_request) == report
             assert claimed["stage"] == "sft" and "resumed_report_checkpoint_ref" not in claimed
-            # A request inside the pause and a status request name the same cause and write nothing.
+            # A request inside the pause and a status request name the same cause and write nothing. The
+            # status keeps its own answer under the three keys: the job has ended and the record shows the claim.
             assert await requested(resume_request) == first[1:]
-            assert await requested(status_request) == [first[2]]
+            job_arn = claimed["sft"]["native_job_arn"]
+            taken = job_ended(run_id, job_arn, "Completed", "continuation_ready", "original")
+            assert await requested(status_request) == [held_answer(taken, message, cause)]
             assert stored(state) == after
 
             # The verdict changes. The next restore takes the claim that the held one left, passes both
@@ -1554,7 +1643,163 @@ def test_a_restore_held_in_its_second_pass_keeps_the_completion_claim_and_the_ne
             assert ended["continuation"]["token"] == claim["token"]
             assert "resumed_report_checkpoint_ref" in ended
             assert len(state.native.calls) == before[2] and len(state.native.processing) == before[3]
-            assert await requested(status_request) == [unavailable(run_id)]
+            assert await requested(status_request) == [
+                run_ended(run_id, job_arn, terminal["response"]["action"])
+            ]
+            assert "restore_held" not in shown(resumed)
+        finally:
+            await close(state)
+
+    asyncio.run(scenario())
+
+
+def every_object(state):
+    """The sha256 of every stored object in the fixture's two object stores, by key and version."""
+    kept = dict(state.ports.objects)
+    kept.update({key: raw for key, raw in state.objects.objects.items() if type(key) is tuple})
+    return {key: hashlib.sha256(raw).hexdigest() for key, raw in kept.items()}
+
+
+def object_bytes(state, reference):
+    """The stored bytes that a checkpoint reference of the run record names."""
+    key = (reference["uri"].split("/", 3)[3], reference["version_id"])
+    raw = state.objects.objects.get(key)
+    return state.ports.objects[key] if raw is None else raw
+
+
+def test_a_restore_that_first_publishes_the_prepared_checkpoint_keeps_it_and_its_claim_when_held(
+    monkeypatch, tmp_path
+):
+    """A restore that finds a prepared checkpoint and no task checkpoint publishes the task checkpoint first.
+
+    The first worker ends after its fine-tuning job was accepted and before it stored its task checkpoint, so
+    the run record names only the prepared checkpoint. The restore of the completed run publishes the task
+    checkpoint, claims the completion between its two passes and is held in the second pass. The publication
+    and the claim are the two stored changes. Nothing kept is discarded, and the next restore takes the same
+    checkpoint and the same claim and publishes nothing.
+    """
+    ahead = later_clock(monkeypatch)
+    script = SimpleNamespace(held=None, from_send=2)
+    promoted = []
+    promote = checkpoint.NormalRunContext.promote_prepared_task
+
+    def counted_promotion(context, **kwargs):
+        promoted.append(context.run_id)
+        return promote(context, **kwargs)
+
+    monkeypatch.setattr(checkpoint.NormalRunContext, "promote_prepared_task", counted_promotion)
+
+    async def scenario():
+        state = setup(monkeypatch, tmp_path, variant="fit-only")
+        publish = checkpoint.NormalRunContext.save_admitted_task
+        attempted = threading.Event()
+
+        def only_a_restore_publishes(context, *args, **kwargs):
+            # The first worker's own publication ends before any write. The promotion of a restore passes
+            # the record it read and goes through.
+            if "_expected_record" not in kwargs:
+                attempted.set()
+                raise ConnectionError("The first worker ended before it stored its task checkpoint.")
+            return publish(context, *args, **kwargs)
+
+        monkeypatch.setattr(checkpoint.NormalRunContext, "save_admitted_task", only_a_restore_publishes)
+        try:
+            reader, received, backend = await prepare_original_submission(state, monkeypatch)
+            deadline = asyncio.get_running_loop().time() + 180
+            while (
+                not attempted.is_set() and not reader.done() and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.005)
+            assert attempted.is_set(), "the first worker never reached its task checkpoint"
+            await close_original_worker(state.work, reader)
+            original = next(iter(backend._sft_store._records.values()))
+            assert original.extra["submission_state"] == "accepted" and len(state.native.calls) == 1
+            run_id = next(event["run_id"] for event in received if event["event"] == "run_started")
+            state.backend, state.original, state.run_id = backend, original, run_id
+            record = record_of(state)
+            assert "prepared_checkpoint_ref" in record and "task_checkpoint_ref" not in record
+            prepared_raw = object_bytes(state, record["prepared_checkpoint_ref"])
+            prefix = json.loads(prepared_raw)["sdk_snapshot"]["data"]["messages"]
+            position = next(index for index, message in enumerate(prefix) if message["role"] == "assistant")
+            script.held = prefix[position]
+            script_guard(monkeypatch, state, script)
+            status_request = {"action": "get_prompt_run_status", "run_id": run_id}
+            resume_request = {"action": "resume_prompt_run", "run_id": run_id}
+            report_request = {"action": "get_prompt_report", "run_id": run_id}
+            cloud_data(state, completed=True)
+            state.native.states[state.original.id] = "Completed"
+            report = await requested(report_request)
+            before, objects_before = stored(state), every_object(state)
+            assert "continuation" not in record and promoted == []
+
+            first = await requested(resume_request)
+            count = len(prefix) + 1
+            message = blocked_message(position + 1, count, "assistant", kinds(script.held))
+            assert len(first) == 3, "the resume request names no cause"
+            cause = first[2]["restore_hold"]
+            assert first == [
+                restoring_state(run_id),
+                failed_state(run_id),
+                held_answer(unavailable(run_id), message, cause),
+            ]
+            # The restore published once, before its checks, and the held check was the second send of that
+            # text, in the second pass.
+            assert promoted == [run_id] and script.sends == 2
+            # Two stored changes: the task checkpoint and the completion claim. Every other key of the run
+            # record is as before.
+            after, claimed = stored(state), record_of(state)
+            claim, task_ref = claimed["continuation"], claimed["task_checkpoint_ref"]
+            assert claimed == {**record, "task_checkpoint_ref": task_ref, "continuation": claim}
+            assert (claim["status"], claim["invocation_state"], claim["invocation_token"]) == (
+                "consumed-ready",
+                "ready",
+                None,
+            )
+            # One stored object is new: the task checkpoint, with the bytes of the prepared checkpoint.
+            objects_after = every_object(state)
+            added = sorted(set(objects_after) - set(objects_before))
+            assert len(added) == 1 and added[0][0] == task_ref["uri"].split("/", 3)[3]
+            assert object_bytes(state, task_ref) == prepared_raw
+            assert {key: objects_after[key] for key in objects_before} == objects_before
+            # Every other row, the report, the jobs and the model calls are as before.
+            row = "PROMPT_RUN#" + run_id
+            assert {key: item for key, item in after[0].items() if key != row} == {
+                key: item for key, item in before[0].items() if key != row
+            }
+            assert after[2:] == before[2:]
+            assert await requested(report_request) == report
+            assert claimed["stage"] == "sft" and "resumed_report_checkpoint_ref" not in claimed
+            # A request inside the pause and a status request name the same cause and write nothing. The
+            # status keeps its own answer under the three keys: the job has ended and the record shows the claim.
+            assert await requested(resume_request) == first[1:]
+            job_arn = claimed["sft"]["native_job_arn"]
+            taken = job_ended(run_id, job_arn, "Completed", "continuation_ready", "original")
+            assert await requested(status_request) == [held_answer(taken, message, cause)]
+            assert stored(state) == after and every_object(state) == objects_after
+
+            # The verdict changes. The next restore finds the task checkpoint, publishes nothing, takes the
+            # claim that the held restore left and continues the run to its report.
+            script.held = None
+            ahead.seconds += runtime._RESUME_FAILED_COOLDOWN_SECONDS + 1
+            resumed = await asyncio.wait_for(requested(resume_request), 180)
+            assert [(event["event"], event.get("state")) for event in resumed] == [
+                ("resume_state", "restoring"),
+                ("run_started", None),
+                ("run_completed", None),
+            ]
+            terminal = resumed[-1]
+            assert (
+                terminal["status"] == "response_received"
+                and FIT_FINAL_TEXT in terminal["response"]["message"]
+            )
+            ended = record_of(state)
+            assert promoted == [run_id]
+            assert ended["task_checkpoint_ref"] == task_ref
+            assert ended["continuation"]["token"] == claim["token"]
+            tasks = "/prompt-runs/" + run_id + "/tasks/"
+            assert [key for key in every_object(state) if tasks in key[0]] == [added[0]]
+            assert "resumed_report_checkpoint_ref" in ended
+            assert len(state.native.calls) == before[2] and len(state.native.processing) == before[3]
             assert "restore_held" not in shown(resumed)
         finally:
             await close(state)

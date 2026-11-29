@@ -1984,7 +1984,7 @@ class ToolBindingBackend:
             if self._warm_owner is not None:
                 self._warm_closed = self._warm_closed or "refused"
         return AgentTurn(
-            final_text="Model input was held at the admission boundary.",
+            final_text=_held_text(self),
             executions=[],
             guardrail_assessment=guardrail_assessment,
             input_admission=self._input_admission_data(),
@@ -2875,9 +2875,9 @@ class ToolBindingBackend:
         with self._warm_lock:
             with self._warm_capture_lock:
                 if self._warm_closed is not None:
-                    return AgentTurn(final_text="The original model continuation is closed.")
+                    return AgentTurn(final_text=ToolBindingBackend.CONTINUATION_CLOSED_TEXT)
                 if self._warm_pending is not None:
-                    return AgentTurn(final_text="The original model acquisition is still pending.")
+                    return AgentTurn(final_text=ToolBindingBackend.ACQUISITION_PENDING_TEXT)
             return self._chat_with_tools_once(message, context, thought_trace=thought_trace, history=history)
 
     def _chat_with_tools_once(
@@ -3014,7 +3014,7 @@ class ToolBindingBackend:
                 creds_msg = diagnose_aws_error(exc, self.settings.aws.effective_profile)
                 if creds_msg is not None:
                     return AgentTurn(final_text=creds_msg, executions=[])
-                return AgentTurn(final_text=f"⚠️ Tool-agent error: {exc}", executions=[])
+                return AgentTurn(final_text=f"{ToolBindingBackend.ERROR_TEXT_PREFIX}{exc}", executions=[])
 
             try:
                 with self._input_lock:
@@ -3036,7 +3036,7 @@ class ToolBindingBackend:
                 return self._input_hold_turn(guardrail_assessment=capture.close())
             if paused:
                 return AgentTurn(
-                    final_text="Waiting for original native operations to complete.",
+                    final_text=ToolBindingBackend.WAITING_TEXT,
                     executions=self._extract_qualified_normal_executions(result, agent),
                     input_admission=self._input_admission_data(),
                 )
@@ -3573,12 +3573,12 @@ class ToolBindingBackend:
                     snapshot = context._captured_sft_snapshot(pending.tool_use_id, admitted)
                     if snapshot is None:
                         snapshot = _record_session_snapshot(event.agent)
-                    context.save_admitted_task(
+                    _save_first_sft_task(
+                        self,
+                        context,
                         snapshot,
-                        pending.tool_use_id,
+                        pending,
                         admitted,
-                        original_job_name=pending.record.id,
-                        policy=self.approval_policy,
                     )
                     self._qualify_precommit_original(event, witness, pending, closed)
             while True:
@@ -4155,7 +4155,7 @@ class ToolBindingBackend:
         return _WarmModelStep(
             "submission_unresolved",
             AgentTurn(
-                final_text="The original native CASE outcome remains UNKNOWN.",
+                final_text=ToolBindingBackend.CASE_UNKNOWN_TEXT,
                 executions=[],
                 input_admission=self._input_admission_data(),
             ),
@@ -4313,7 +4313,7 @@ class ToolBindingBackend:
                     self._qualify_warm_producer(pending)
                     turn = AgentTurn(
                         (
-                            "Waiting for original native operations to complete."
+                            ToolBindingBackend.WAITING_TEXT
                             if self._pending_pause_result(pending.agent, result)
                             else self._extract_final_text(result)
                         ),
@@ -4494,7 +4494,7 @@ class ToolBindingBackend:
                     self._qualify_warm_original(pending)
                     turn = AgentTurn(
                         final_text=(
-                            "Waiting for original native operations to complete."
+                            ToolBindingBackend.WAITING_TEXT
                             if self._pending_pause_result(pending.agent, result)
                             else self._extract_final_text(result)
                         ),
@@ -4574,6 +4574,52 @@ class ToolBindingBackend:
                 if texts:
                     return "\n".join(texts)
         return str(result)
+
+    # Texts that a turn of this backend carries in the place of an answer of the agent: the start of the
+    # text of a failed agent call, the text of a turn that paused for original work, and three fixed texts
+    # of a turn whose original work is closed, still pending or left without a known outcome. Every writer
+    # of them in this file and `stands_in_for_an_answer` read them here, by the name of this class, so a
+    # text and its reading change together. A failed call can also carry the credential message of
+    # `bedrock_creds`, whose start is shared in the same way. `engine.py` spells the waiting text once more
+    # for a paused turn of a worker that took over; that report is never read as a first report.
+    ERROR_TEXT_PREFIX = "⚠️ Tool-agent error: "
+    WAITING_TEXT = "Waiting for original native operations to complete."
+    CONTINUATION_CLOSED_TEXT = "The original model continuation is closed."
+    ACQUISITION_PENDING_TEXT = "The original model acquisition is still pending."
+    CASE_UNKNOWN_TEXT = "The original native CASE outcome remains UNKNOWN."
+
+    @staticmethod
+    def stands_in_for_an_answer(message: Any) -> bool:
+        """Whether a rendered turn message is a text that this backend wrote in the place of an answer.
+
+        The stored report of such a turn has the action of an ordinary turn and no field of its own, so the
+        message is read. A failed agent call lists no tool, and `render_agent_turn` then gives its text
+        unchanged: the message starts with the error prefix or with the start of the credential message. A
+        paused turn renders as the waiting text alone, as one line break and the waiting text when none of
+        its tool calls shows a line, or as its tool lines, an empty line and the waiting text. The turn of a
+        further message to a backend whose original continuation is closed or whose model acquisition is
+        still pending, and the turn of a wait for an evaluation case that closed without a known outcome,
+        list no tool either: the message is one of the three fixed texts and nothing else. An answer of the
+        agent matches only when its turn shows no tool line and its text starts like the text of a failed
+        call or is exactly one of the three fixed texts, or when its last paragraph is the waiting text. A
+        message that is no text raises `TypeError`.
+        """
+        from ...config.bedrock_creds import CREDENTIAL_DIAGNOSTIC_PREFIX
+
+        if type(message) is not str:
+            raise TypeError("a rendered turn message is text")
+        waiting = ToolBindingBackend.WAITING_TEXT
+        return (
+            message.startswith((ToolBindingBackend.ERROR_TEXT_PREFIX, CREDENTIAL_DIAGNOSTIC_PREFIX))
+            or message in (waiting, "\n" + waiting)
+            or message.endswith("\n\n" + waiting)
+            or message
+            in (
+                ToolBindingBackend.CONTINUATION_CLOSED_TEXT,
+                ToolBindingBackend.ACQUISITION_PENDING_TEXT,
+                ToolBindingBackend.CASE_UNKNOWN_TEXT,
+            )
+        )
 
     def _extract_qualified_normal_executions(self, result: Any, agent: Any) -> list[ToolExecution]:
         """Use one admitted-history trace only for the current normal run."""
@@ -4760,3 +4806,69 @@ class ToolBindingBackend:
         if not isinstance(args, dict):
             args = {}
         return name, args
+
+
+# The message of a held turn. Every hold ends with this sentence; one case adds the sentences below it.
+_HELD_TEXT = "Model input was held at the admission boundary."
+# What follows the sentence when the first worker's checkpoint save was refused only because the request that
+# starts the fine-tuning job has no recorded outcome. `{job}` is the job's fixed name, the only value shown.
+_UNCONFIRMED_SFT_TEXT = (
+    " The run's stored record has no outcome for the request to start the SFT training job {job}."
+    " The record does not show whether the job was started. The runtime sends no request to start the job"
+    " from this point on."
+    " If the job exists, the runtime makes one automatic attempt to resume the run when the job ends."
+    " If that attempt does not get through, a resume_prompt_run request for this run continues it."
+    " The run continues to its final report only if the job completed and the runtime can confirm that it is"
+    " the job this run requested. A new worker then uses the job. The job is not started again."
+    " If the job failed, was stopped, or cannot be confirmed as this run's job, the run does not continue."
+    " This report then stays the run's report. Stopping the job ends the run for good."
+    " If no such job exists, nothing is running. Sending the prompt again then starts a new run from the"
+    " beginning. The AWS CLI command aws sagemaker describe-training-job --training-job-name {job} shows the job."
+)
+
+
+def _save_first_sft_task(backend, context, snapshot, pending, admitted):
+    """The first worker's save of the task checkpoint for its submitted fine-tuning job.
+
+    The save and its refusals are unchanged, and the caller holds the turn on any refusal as before. One refusal
+    is noted for the held report of the same turn: the loader's refusal that only the missing outcome of the
+    submission caused (`_unconfirmed_original_job`), for the job this worker submitted. Nothing is read, written
+    or logged for the note.
+    """
+    from ...control_plane.normal_run_checkpoint import _unconfirmed_original_job
+
+    try:
+        context.save_admitted_task(
+            snapshot,
+            pending.tool_use_id,
+            admitted,
+            original_job_name=pending.record.id,
+            policy=backend.approval_policy,
+        )
+    except ValueError as refusal:
+        name = _unconfirmed_original_job(refusal)
+        if name is not None and name == pending.record.id:
+            backend._unconfirmed_sft = (backend._input_cycle, name)
+        raise
+
+
+def _held_text(backend):
+    """The message of a held turn: the fixed sentence, and for one cause the sentences that name the job.
+
+    The sentences are added only in the turn in which the first worker's checkpoint save noted a submission
+    without a recorded outcome, and only for a plain job name. A hold of any other cause, a later turn and a
+    backend without such a note get the fixed sentence alone.
+    """
+    noted = getattr(backend, "_unconfirmed_sft", None)
+    if type(noted) is not tuple or len(noted) != 2 or noted[0] != getattr(backend, "_input_cycle", None):
+        return _HELD_TEXT
+    name = noted[1]
+    if (
+        type(name) is not str
+        or not 1 <= len(name) <= 63
+        or not name.isascii()
+        or not name[0].isalnum()
+        or not name.replace("-", "").isalnum()
+    ):
+        return _HELD_TEXT
+    return _HELD_TEXT + _UNCONFIRMED_SFT_TEXT.replace("{job}", name)

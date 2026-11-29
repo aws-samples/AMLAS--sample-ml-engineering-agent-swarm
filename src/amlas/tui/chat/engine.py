@@ -1021,6 +1021,8 @@ class ChatEngine:
         )
         from .tool_binding_backend import AgentTurn, _warn_input_hold
 
+        # The facts of an earlier call are dropped: an error end is taken only for the call that just ended.
+        self._normal_completion_ended = None
         backend = self.tool_backend
         agent = getattr(self, "_normal_agent", None)
         owned = getattr(self, "_normal_completion", None)
@@ -1058,6 +1060,9 @@ class ChatEngine:
                 with backend._input_lock:
                     already_held = backend._input_hold
                     backend._input_hold = True
+                    # Whether an input hold was set before the first fence refusal; read only by the error end.
+                    # Stored under the lock: the first fence to take it is the one whose reading is kept.
+                    notice_state.setdefault("fence_hold", already_held)
                 if not already_held:
                     _warn_input_hold("AMLAS_INPUT_HOLD phase=completion_fence reason=fence_refused")
                 raise
@@ -1081,6 +1086,7 @@ class ChatEngine:
             report_record = recovery_report_paragraph(context)
             apply_recovery_notice(agent, context)
             notice_state["prompt"] = agent.system_prompt
+            notice_state["record"] = report_record
             agent.hooks.add_callback(BeforeModelCallEvent, fence)
             agent.hooks.add_callback(BeforeToolCallEvent, fence)
             if composed is not None:
@@ -1149,17 +1155,82 @@ class ChatEngine:
             held_response = append_recovery_report(held_response, report_record)
             held_current()
             return held_response
-        except BaseException:
+        except BaseException as error:
             with backend._input_lock:
                 already_held = backend._input_hold
                 backend._input_hold = True
             if not already_held:
                 _warn_input_hold("AMLAS_INPUT_HOLD phase=completion_run reason=completion_refused")
+            if (
+                isinstance(error, Exception)
+                and notice_state["prompt"] is not None
+                and (not already_held or notice_state.get("fence_hold") is False)
+            ):
+                # Error end: the start write is confirmed and the notice is applied, the invocation ended with
+                # an error, and no input hold was set except by a fence of this function that no hold preceded.
+                # `end_started_normal_completion` may close the run from these facts. A hold, a failed held end,
+                # an interrupt outside `Exception` and an error before the start write leave nothing.
+                self._normal_completion_ended = (
+                    backend,
+                    agent,
+                    owned,
+                    snapshot_raw,
+                    notice_state["prompt"],
+                    notice_state["record"],
+                )
             raise
         finally:
             capture.close()
             if composed is not None and agent.callback_handler is composed:
                 agent.callback_handler = previous
+
+    def end_started_normal_completion(self, respond):
+        """Return the source-written end of this engine's started continuation after it failed without a hold.
+
+        `continue_normal_completion` keeps the facts of its one invocation only when the start write was
+        confirmed, the notice was applied and the invocation then ended with an `Exception` while no input hold
+        was set; a fence refusal that no hold preceded counts as such an error. A later call of that function
+        drops them. This method takes the end with
+        the checks of the held end: the four lifetime identities, the system prompt that carries the notice and
+        the durable completion qualification, once before `respond` builds the response and once after the
+        runtime recovery record was appended. `respond` receives a copy of the verified original SFT result and
+        returns a `ChatResponse`. A refusal raises and keeps the facts, so the caller may ask again; a returned
+        end spends them. Nothing is invoked, and no hold, log line or run-record field is added.
+        """
+        from .recovery_notice import append_recovery_report
+
+        ended = getattr(self, "_normal_completion_ended", None)
+        if type(ended) is not tuple or len(ended) != 6:
+            raise ValueError("normal completion has no started invocation that ended with an error")
+        backend, agent, owned, snapshot_raw, prompt, report_record = ended
+        context, token, qualify_original = owned
+
+        def ended_current():
+            # The terms of `held_current()` in `continue_normal_completion`: lifetime, notice and the durable
+            # completion qualification (approval, original job, claimed token, run record, snapshot).
+            if (
+                self.tool_backend is not backend
+                or self._normal_agent is not agent
+                or self._normal_completion is not owned
+                or self._normal_completion_snapshot != snapshot_raw
+                or agent.system_prompt != prompt
+            ):
+                raise ValueError("normal continuation lifetime changed")
+            context.qualify_completion(
+                token,
+                policy=backend.approval_policy,
+                qualify_original=qualify_original,
+                sdk_snapshot=json.loads(snapshot_raw),
+            )
+
+        ended_current()
+        response = respond(copy.deepcopy(backend._normal_original_result))
+        if type(response) is not ChatResponse:
+            raise TypeError("normal completion end must be a typed ChatResponse")
+        response = append_recovery_report(response, report_record)
+        ended_current()
+        self._normal_completion_ended = None
+        return response
 
     def load_normal_snapshot(self, task):
         """Freshly admit the native-bound prefix and load the public SDK snapshot."""

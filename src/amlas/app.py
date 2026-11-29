@@ -255,11 +255,17 @@ def _restore_held_answer(base: dict[str, Any], hold: Any, session_hash: str | No
 
     `hold` is what a failed resume record keeps as `restore_hold`: the session hash that owns the run and the
     closed cause DATA. Only that session gets an answer. Only an `unavailable` or `available` status answer is
-    extended, with every key and value kept. Nothing is read or written outside this process.
+    extended, with every key and value kept. An answer that says the run has ended is left as it is. Nothing is
+    read or written outside this process.
     """
     import copy
 
-    if hold is None or hold[0] != session_hash or base.get("status") not in ("unavailable", "available"):
+    if (
+        hold is None
+        or hold[0] != session_hash
+        or base.get("status") not in ("unavailable", "available")
+        or base.get("run_state") == "ended"
+    ):
         return None
     try:
         data = copy.deepcopy(hold[1])
@@ -321,14 +327,33 @@ def _original_sft_failure_class(native_status: str, description: Any) -> str:
 
 
 class _OriginalSftEnd:
-    """Closed facts of an original SFT job that ended Failed or Stopped; no authority."""
+    """Closed facts of an original SFT job whose end ends the run: Failed, Stopped, or not confirmed; no authority."""
 
-    __slots__ = ("failure_class", "job_name", "native_status", "recipe_id", "selected")
+    __slots__ = (
+        "confirmed",
+        "failure_class",
+        "job_name",
+        "native_status",
+        "prepared_only",
+        "recipe_id",
+        "selected",
+    )
 
     def __init__(
-        self, job_name: str, native_status: str, failure_class: str, recipe_id: Any, selected: Any = None
+        self,
+        job_name: str,
+        native_status: str,
+        failure_class: str,
+        recipe_id: Any,
+        selected: Any = None,
+        *,
+        confirmed: bool = True,
+        prepared_only: bool = False,
     ) -> None:
         self.job_name, self.native_status, self.failure_class = job_name, native_status, failure_class
+        # `confirmed` False: the job under the run's name ended and could not be confirmed as this run's job.
+        # `prepared_only`: the run has no task checkpoint, and its report may only be stored while that holds.
+        self.confirmed, self.prepared_only = confirmed, prepared_only
         self.recipe_id = recipe_id if recipe_id in ("fit_v1", "full_v1") else None
         # SelectedInstanceType and SelectedInstanceCount of a preference-list job, both or neither.
         kind = selected.get("SelectedInstanceType") if type(selected) is dict else None
@@ -363,6 +388,45 @@ def _original_sft_end(backend: Any, result: dict[str, Any]) -> _OriginalSftEnd:
     )
 
 
+def _prepared_original_sft_end(run_id: str, context: Any, policy: Any, refusal: BaseException) -> Any:
+    """How a run that has only its prepared checkpoint ends when its promotion was refused, or None.
+
+    `refusal` is the error of `promote_prepared_task`. Only a refusal that the promotion marked as an end of the
+    run gives an end: the run's own verified job ended Failed or Stopped, or the job under the run's name has
+    ended and its description does not match the recorded request. Every other refusal gives None, and the
+    caller raises it as before. When a report is already retained (the first worker's), nothing more is stored
+    and the answer is the closed completed event. Otherwise the closed facts of the end are returned, and the
+    caller retains one source-written report for them outside the restore attempts.
+    """
+    from .control_plane.normal_run_checkpoint import _prepared_original_end
+
+    end = _prepared_original_end(refusal)
+    if end is None:
+        return None
+    if context.has_retained_report(policy=policy):
+        return _resume_state_event(run_id, "completed")
+    if not end.confirmed:
+        return _OriginalSftEnd(
+            end.job_name,
+            end.native_status,
+            "unclassified",
+            end.recipe_id,
+            confirmed=False,
+            prepared_only=True,
+        )
+    from .backends.adapters.qwen_sft import selected_instance
+
+    description = end.description if type(end.description) is dict else {}
+    return _OriginalSftEnd(
+        end.job_name,
+        end.native_status,
+        _original_sft_failure_class(end.native_status, description),
+        end.recipe_id,
+        selected_instance(description, end.request),
+        prepared_only=True,
+    )
+
+
 def _resume_envelope(run_id: str) -> dict[str, Any]:
     """The closed envelope of a resumed run's stream and report."""
     try:
@@ -385,47 +449,247 @@ def _resume_envelope(run_id: str) -> dict[str, Any]:
     }
 
 
+def _original_sft_report_response(message: str, original_sft: dict[str, Any], **more: Any) -> dict[str, Any]:
+    """The typed response of a report that the runtime writes itself about a run's original SFT job."""
+    return {
+        "message": message,
+        "action": "original_sft_ended",
+        "data": {"original_sft": original_sft, **more, "data_only": True, "quality_success": False},
+        "suggestions": [],
+    }
+
+
 def _report_original_sft_end(run_id: str, session_hash: str, end: _OriginalSftEnd) -> dict[str, Any]:
     """Retain one source-written final report for a run whose original SFT job ended without a checkpoint.
 
     The report goes to the original's single-assignment pointer (no report is retained yet; the caller
     checked). It names the job, its native terminal state and the closed class of the reason, and says
     that nothing ran after it and nothing was retried. The resume then answers completed.
+
+    Two more ends of a run that has only its prepared checkpoint use this report. Its own verified job that
+    ended Failed or Stopped gets the same message and data. A job under the run's name that has ended and
+    whose description does not match the recorded request gets its own sentences: they say what the runtime
+    saw and name no cause, the run used nothing of the job, and nothing is said about a checkpoint. For both,
+    the report is stored only while the run's row still holds no task checkpoint.
     """
-    message = (
-        "Fine-tuning did not finish, so this run ends here. The SFT training job "
-        + end.job_name
-        + " ended "
-        + end.native_status
-        + " (reason class: "
-        + end.failure_class
-        + ") after the worker that started the run had ended, and it produced no checkpoint. "
-        "No generation or paired evaluation ran, no job was submitted again and nothing was retried. "
-        "To train again, start a new run."
-    )
-    response = {
-        "message": message,
-        "action": "original_sft_ended",
-        "data": {
-            "original_sft": {
-                "job_name": end.job_name,
-                "native_status": end.native_status,
-                "failure_class": end.failure_class,
-                "recipe_id": end.recipe_id,
-                "checkpoint": False,
-                **end.selected,
-            },
-            "data_only": True,
-            "quality_success": False,
-        },
-        "suggestions": [],
-    }
+    if end.confirmed:
+        message = (
+            "Fine-tuning did not finish, so this run ends here. The SFT training job "
+            + end.job_name
+            + " ended "
+            + end.native_status
+            + " (reason class: "
+            + end.failure_class
+            + ") after the worker that started the run had ended, and it produced no checkpoint. "
+            "No generation or paired evaluation ran, no job was submitted again and nothing was retried. "
+            "To train again, start a new run."
+        )
+        original_sft = {
+            "job_name": end.job_name,
+            "native_status": end.native_status,
+            "failure_class": end.failure_class,
+            "recipe_id": end.recipe_id,
+            "checkpoint": False,
+            **end.selected,
+        }
+    else:
+        message = (
+            "This run ends here. The SFT training job "
+            + end.job_name
+            + " ended "
+            + end.native_status
+            + ". The job's description does not match the request this run recorded. The runtime could not"
+            " confirm that this was the job the run requested. So the run used nothing from the job. No"
+            " generation or paired evaluation ran. No job was submitted again. The runtime did not stop the"
+            " job. Nothing was retried. Any output stays stored under that job. To train again, start a new"
+            " run."
+        )
+        original_sft = {
+            "job_name": end.job_name,
+            "native_status": end.native_status,
+            "recipe_id": end.recipe_id,
+            "confirmed": False,
+        }
+    response = _original_sft_report_response(message, original_sft)
     try:
-        _retain_prompt_report(run_id, _resume_envelope(run_id), response, session_hash)
+        if end.prepared_only:
+            _retain_prompt_report(
+                run_id, _resume_envelope(run_id), response, session_hash, _prepared_only=True
+            )
+        else:
+            _retain_prompt_report(run_id, _resume_envelope(run_id), response, session_hash)
     except Exception as error:
         _warn_normal_restore_failure("report_retention", error)
         return _resume_failure_event(run_id, "report_retention", error, transient=False)
     return _resume_state_event(run_id, "completed")
+
+
+def _continuation_error_response(original: Any, diagnostic: dict[str, str]) -> Any:
+    """The typed source-written response for a started continuation that failed without a hold.
+
+    `original` is the verified original SFT result of the restored run and `diagnostic` the closed pair of the
+    `failed` answer for the error. The response names the job, says that it completed and where its output
+    stays, gives the two diagnostic values and says what the user can do next. It holds no other text: never the
+    text of the error. Facts that are not those of a completed job with a plain job name raise `ValueError`.
+    """
+    from .control_plane.normal_run_checkpoint import _original_training_complete
+    from .tui.chat.models import ChatResponse
+
+    job_name = original.get("job_name") if type(original) is dict else None
+    if (
+        type(job_name) is not str
+        or not 1 <= len(job_name) <= 63
+        or not job_name.isascii()
+        or not job_name[0].isalnum()
+        or not job_name.replace("-", "").isalnum()
+        or not _original_training_complete(original)
+    ):
+        raise ValueError("original SFT completion facts unavailable")
+    recipe_id = original.get("recipe_id")
+    message = (
+        "Fine-tuning finished. The SFT training job "
+        + job_name
+        + " ended Completed. Its output stays stored under that job. The worker that took over after fine-tuning"
+        " stopped with an error while it continued the run (stage: "
+        + diagnostic["restore_stage"]
+        + ", error class: "
+        + diagnostic["exception_class"]
+        + "), and no final report of the agent was stored. This end does not undo earlier actions, and any jobs"
+        " already submitted may still be running. The runtime did not run the continuation again and did not"
+        " submit the SFT training job again. The run has ended and cannot be resumed. To try again, send a"
+        " prompt; a new run starts from the beginning."
+    )
+    return ChatResponse(
+        **_original_sft_report_response(
+            message,
+            {
+                "job_name": job_name,
+                "native_status": "Completed",
+                "recipe_id": recipe_id if recipe_id in ("fit_v1", "full_v1") else None,
+                "checkpoint": True,
+            },
+            diagnostic=dict(diagnostic),
+        )
+    )
+
+
+def _continuation_error_end(engine: Any, diagnostic: Any) -> Any:
+    """The source-written end of a take-over whose started continuation failed without a hold, or None.
+
+    `diagnostic` is the closed pair of the `failed` answer for the same error: stage `continuation` and a
+    reviewed exception category. The engine decides whether the end may be taken: it keeps the facts of a
+    started invocation that ended with an error and without a hold, and it runs the checks of the held end
+    before and after the response is built (`ChatEngine.end_started_normal_completion`). The engine's
+    qualification has then just read the original SFT job again as completed. A refusal of the engine is asked
+    again only for the transient classes of the restore, at most three times in all. Every other refusal, an
+    engine without such an end and a diagnostic outside the closed values give None, and the caller keeps its
+    `failed` answer.
+    """
+    end = getattr(engine, "end_started_normal_completion", None)
+    if (
+        not callable(end)
+        or type(diagnostic) is not dict
+        or set(diagnostic) != {"restore_stage", "exception_class"}
+        or diagnostic["restore_stage"] != "continuation"
+        or diagnostic["exception_class"] not in {*_RESTORE_ERROR_CATEGORIES.values(), "Exception"}
+    ):
+        return None
+
+    def respond(original: Any) -> Any:
+        return _continuation_error_response(original, diagnostic)
+
+    for number in range(_RESTORE_ATTEMPTS):
+        try:
+            return end(respond)
+        except Exception as refusal:
+            if number + 1 >= _RESTORE_ATTEMPTS or not _restore_error_is_transient(refusal):
+                return None
+            _restore_pause(_restore_backoff(number))
+    return None
+
+
+def _reads_as_final_response(action: Any) -> bool:
+    """Whether a response with this action is none of the three closed ends, by its action alone.
+
+    The closed reading is the one the status uses for a stored report (`_ended_keys`): a hold, a guardrail
+    intervention and a report that the runtime wrote itself are named as such, and every other action reads
+    as a final response. The resume body reads the response that its continuation returned this way. The
+    action alone does not make a stored report the agent's own final response
+    (`_is_agents_final_response`).
+    """
+    from .control_plane.normal_run_checkpoint import _ended_keys
+
+    return _ended_keys({"response": {"action": action}})["ended_action"] == "response_received"
+
+
+def _is_agents_final_response(response: Any) -> bool:
+    """Whether the response of a stored report is the agent's own final response.
+
+    Two readings must both hold. The response carries none of the three closed actions
+    (`_reads_as_final_response`). And its message is none of the texts that the tool-bound backend writes
+    itself in the place of an answer: the text of a turn whose agent call failed, in both its forms, the
+    waiting text of a paused turn, and the fixed texts of a closed, pending or unknown original. Such a
+    report carries the action of an ordinary turn and no field of its own, so the backend reads the message
+    with the definitions it writes the texts with (`ToolBindingBackend.stands_in_for_an_answer`). An answer
+    of the agent that this reading takes for one of the texts is not kept, which is what the runtime did
+    before a final report was kept. A response without an action raises, and so does a message that is no
+    text beside an action that reads as final; the caller counts both as a doubt.
+    """
+    from .tui.chat.tool_binding_backend import ToolBindingBackend
+
+    return _reads_as_final_response(response["action"]) and not ToolBindingBackend.stands_in_for_an_answer(
+        response["message"]
+    )
+
+
+def _original_final_report_kept(run_id: str, session_hash: str, *, in_doubt: bool = True) -> bool:
+    """Whether a continuation that did not finish must leave the run's stored report as the one returned.
+
+    A report of the worker that took over is returned in place of the first worker's report from the moment
+    it is stored. A first worker that waited for its SFT job can finish the run itself and store the agent's
+    final response, and a late resume that reaches a new process then continues the run once more. The error
+    end of that continuation must not take the place of the final response, and neither must a hold or a
+    guardrail intervention that it returns. The stored report is read with the verified read of the report
+    request (`read_normal_prompt_report`), and `_is_agents_final_response` says what it is: a hold, a
+    guardrail intervention and a report that the runtime wrote itself are not kept, and neither is a report
+    whose message is a text that the backend wrote in the place of an answer (the text of a failed agent
+    call, the waiting text of a paused turn, a fixed text of a closed, pending or unknown original). Every
+    other report is the agent's own final response and is kept. A read that returns None means native
+    storage that is not selected, where the retention stores no native report, and keeps nothing.
+
+    `in_doubt` is the answer when a report may be stored and the read cannot return and verify it. The
+    error end asks with True: that end did not exist before, so storing nothing can never hide a report.
+    A report that cannot be read or verified then counts as kept, and so do a missing row and a refused
+    presence read; only a row without a report pointer keeps nothing, which the row's own presence read
+    tells from a report that cannot be verified. A returned hold or guardrail intervention asks with False:
+    such a response was stored before this check existed, so it is withheld only for a final response that
+    the read returned, and no presence read follows a refusal. A refusal is asked again only for the
+    transient classes of the restore, at most three times in all; when the attempts run out the answer is
+    `in_doubt`. A returned report whose action or message cannot be read gives `in_doubt` as well. Nothing
+    is written.
+    """
+    from .control_plane.normal_run_checkpoint import prepare_normal_run, read_normal_prompt_report
+
+    def kept() -> bool:
+        try:
+            report = read_normal_prompt_report(run_id, session_hash)
+        except Exception as refusal:
+            if not in_doubt or _restore_error_is_transient(refusal):
+                raise
+            # The verified read refuses a row without a report pointer and a report it cannot verify alike;
+            # the row's own presence read tells the two apart.
+            context = prepare_normal_run(run_id, session_hash)
+            return context is None or context.has_retained_report(policy=_runtime_prompt_policy())
+        return report is not None and _is_agents_final_response(report["response"])
+
+    for number in range(_RESTORE_ATTEMPTS):
+        try:
+            return kept()
+        except Exception as refusal:
+            if number + 1 >= _RESTORE_ATTEMPTS or not _restore_error_is_transient(refusal):
+                return in_doubt
+            _restore_pause(_restore_backoff(number))
+    return in_doubt
 
 
 def _env_float(name: str, default: float) -> float:
@@ -731,7 +995,18 @@ def _resume_normal_prompt_body(payload, *, continue_completed=True, on_ready=Non
     that retry. A restore that ends in an error returns the closed `resume_state` failure
     event; it is never reported as an unavailable-but-successful response. When the input
     check held that restore, `on_restore_held` first receives the session hash and the closed
-    cause DATA of the hold error; the returned event is the same.
+    cause DATA of the hold error; the returned event is the same. A continuation that started
+    and then failed without a hold returns the source-written end response when the engine's
+    checks pass (`_continuation_error_end`); the worker retains it as the report of the resumed
+    run. That end is not returned when the run's row already holds the first worker's final
+    response, and also not when the stored report cannot be read or verified
+    (`_original_final_report_kept`), because the report of the resumed run would be returned in
+    its place. A continuation that returns a hold or a guardrail intervention ends as a failed
+    continuation only when the verified read returned that final response; in every other case
+    its response is returned as before. A first report that holds a text of the product in the
+    place of an answer is no final response (`_is_agents_final_response`): beside it that end,
+    when the engine gives one, and a returned hold or intervention are returned as before.
+    Every other failed continuation returns the closed failure event as before.
     """
     from contextlib import ExitStack
 
@@ -770,7 +1045,15 @@ def _resume_normal_prompt_body(payload, *, continue_completed=True, on_ready=Non
         has_task = context.has_task_checkpoint(policy=policy)
         if not has_task and context.has_prepared_checkpoint(policy=policy):
             restore_stage = "checkpoint_promote"
-            context.promote_prepared_task(policy=policy)
+            try:
+                context.promote_prepared_task(policy=policy)
+            except ValueError as refusal:
+                # A job that ended without a result, or that is not this run's job, ends the run; any other
+                # refusal is raised as before.
+                ended = _prepared_original_sft_end(run_id, context, policy, refusal)
+                if ended is None:
+                    raise
+                return ended, None
             has_task = context.has_task_checkpoint(policy=policy)
             if not has_task:
                 raise ValueError("promoted normal TASK checkpoint unavailable")
@@ -829,10 +1112,23 @@ def _resume_normal_prompt_body(payload, *, continue_completed=True, on_ready=Non
             raise ValueError("normal completion continuation unavailable")
         if on_ready is not None:
             on_ready()
-        return continuation()
+        response = continuation()
+        if not _reads_as_final_response(getattr(response, "action", None)) and _original_final_report_kept(
+            run_id, session_hash, in_doubt=False
+        ):
+            # A hold or a guardrail intervention of this continuation would be returned in place of the first
+            # worker's final response, which the verified read returned. The request ends as a failed
+            # continuation, and nothing is stored. Without such a read the response is stored as before.
+            raise ValueError("normal continuation ended without a final response beside a kept final report")
+        return response
     except Exception as error:
         _warn_normal_restore_failure("continuation", error)
-        return _resume_failure_event(run_id, "continuation", error, transient=False)
+        failed = _resume_failure_event(run_id, "continuation", error, transient=False)
+        ended = _continuation_error_end(engine, failed["diagnostic"])
+        # The stored report is read last, right before the worker would retain the end in its place.
+        if ended is None or _original_final_report_kept(run_id, session_hash):
+            return failed
+        return ended
     finally:
         stack.close()
 
@@ -996,12 +1292,16 @@ def _retain_prompt_report(
     *,
     _native_report_required: bool = True,
     _resumed: bool = False,
+    _prepared_only: bool = False,
 ) -> None:
     """Retain the typed report of one worker without execution or new authority.
 
     `_resumed` is set only by the worker of a resumed (replacement) run: its final report is
     published as the separate single-assignment resumed pointer and supersedes the original
     worker's report; the original pointer and its conflict refusal stay unchanged.
+    `_prepared_only` is set only for the end report of a run whose promotion was refused for good:
+    the report goes to the original pointer and is refused once the run's row holds a task checkpoint.
+    The two flags are refused together: the row condition belongs to the original pointer alone.
     """
     report = {
         "event": "run_completed",
@@ -1010,7 +1310,12 @@ def _retain_prompt_report(
         "worker_finished": True,
         **envelope,
     }
-    if type(_native_report_required) is not bool or type(_resumed) is not bool:
+    if (
+        type(_native_report_required) is not bool
+        or type(_resumed) is not bool
+        or type(_prepared_only) is not bool
+        or (_resumed and _prepared_only)
+    ):
         raise TypeError("private report applicability must be source-owned bool DATA")
     try:
         if _native_report_required:
@@ -1022,6 +1327,8 @@ def _retain_prompt_report(
                 try:
                     if _resumed:
                         retain_normal_prompt_report(run_id, session_hash, report, resumed=True)
+                    elif _prepared_only:
+                        retain_normal_prompt_report(run_id, session_hash, report, prepared_only=True)
                     else:
                         retain_normal_prompt_report(run_id, session_hash, report)
                     break

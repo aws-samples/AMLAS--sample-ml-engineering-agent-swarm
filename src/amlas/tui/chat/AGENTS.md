@@ -1015,14 +1015,101 @@ follows, whether or not tools run:
 `This hold does not undo earlier actions, and any jobs already submitted may still be running.`
 
 `_agent_turn_response` builds the response. The runtime recovery record follows the message, as on the normal path.
-The replacement worker stores the report under `resumed_report_checkpoint_ref` in the run record. The held end adds
-no log line, no new response action, and no run-record field.
+The replacement worker stores the report under `resumed_report_checkpoint_ref` in the run record, unless the
+verified read of the stored report returns the agent's own final response: the resume body then ends the
+request as a failed continuation and nothing is stored (see "Kept final report of the first worker" in
+`src/amlas/AGENTS.md`). The held end adds no log line, no new response action, and no run-record field.
 
 The normal path stays first in the function. Its statements stay in the same order.
 `tests/test_recovery_report_record.py::test_order_inside_continue_normal_completion` checks that order. Keep changes
 to the held end after the normal path in the source. See `tests/test_normal_resumed_run_held.py` for the tests.
 
-### Cause of a held restore admission (added 2026-11-25)
+### Held report of a submission without a recorded outcome (added 2026-11-27)
+
+The first worker saves the TASK checkpoint for its submitted fine-tuning job in `_complete_original_before_commit`
+in `tool_binding_backend.py`. That save goes through the module function `_save_first_sft_task(backend, context,
+snapshot, pending, admitted)`. It makes the same `save_admitted_task` call and raises the same refusals. When the
+refusal names the job this worker submitted (`_unconfirmed_original_job` in
+`control_plane/normal_run_checkpoint.py`: the journal record is `CREATE_ATTEMPTED` or `AMBIGUOUS` with its
+snapshot, and only the missing outcome refuses it), the function first stores `(backend._input_cycle, job name)`
+on the backend as `_unconfirmed_sft`. The caller holds the turn on any refusal, as before, with the existing line
+`AMLAS_INPUT_HOLD phase=pending_bookkeeping reason=callback_refused`.
+
+`_input_hold_turn` takes its message from `_held_text(backend)`. `_held_text` returns the fixed sentence
+`_HELD_TEXT`. It appends `_UNCONFIRMED_SFT_TEXT` with the job name only when the note belongs to the current turn
+(the same `_input_cycle`) and the name is a plain job name: 1 to 63 ASCII letters, digits or hyphens, starting with
+a letter or digit. A hold of any other cause, a later turn of the same backend and a backend without the note get
+the fixed sentence alone, byte for byte as before. The message of this one case:
+
+`Model input was held at the admission boundary. The run's stored record has no outcome for the request to start
+the SFT training job <job>. The record does not show whether the job was started. The runtime sends no request to
+start the job from this point on. If the job exists, the runtime makes one automatic attempt to resume the run when
+the job ends. If that attempt does not get through, a resume_prompt_run request for this run continues it. The run
+continues to its final report only if the job completed and the runtime can confirm that it is the job this run
+requested. A new worker then uses the job. The job is not started again. If the job failed, was stopped, or cannot
+be confirmed as this run's job, the run does not continue. This report then stays the run's report. Stopping the
+job ends the run for good. If no such job exists, nothing is running. Sending the prompt again then starts a new
+run from the beginning. The AWS CLI command aws sagemaker describe-training-job --training-job-name <job> shows
+the job.`
+
+The first three added sentences say what the stored record shows and name no cause. The record is left without
+an outcome when the answer was lost, when the request never arrived and when the write of the outcome failed. It
+is left so as well when no request was sent at all (the write that stores the copy of the request was applied
+and its answer was lost) and when the service answered with an error that the adapter does not treat as a
+refusal. Keep these sentences true in all five.
+
+The job name is the only value the sentences show. They promise one automatic attempt and no more: the job's
+completion event asks the runtime to resume the run once, and a run that has only its prepared checkpoint has no
+wake record that is sent again. Keep the sentences true to that. No log line, response action word or response data
+key changed: the action stays `input_admission_held`. Nothing is read, written or logged for the note. In
+`tool_binding_backend.py` one line and one seven-line call were replaced in place and the new functions stand at
+the end of the module, so no earlier line changed its number. Why: the report of this worker named another cause
+and no job, while the run is taken over once the job has completed. See
+`tests/test_normal_unconfirmed_original_report.py` for the tests.
+
+### Error end of the continuation (added 2026-11-27)
+
+`continue_normal_completion` returns and raises as before. When it raises, its closing handler keeps the facts of
+the invocation on the engine, as `_normal_completion_ended`, if three things hold. The error is an `Exception`.
+The start write was confirmed and the notice was applied, so `notice_state["prompt"]` is set. No input hold was
+set when the handler ran, or a fence of the function refused and no hold was set before its first refusal; `fence`
+records that in `notice_state["fence_hold"]` while it holds the backend's input lock, so the reading that is kept
+is that of the fence that took the lock first. The kept facts are the backend, the `Agent`, the claim, the snapshot
+text, the system prompt that carries the notice and the runtime recovery record, which `notice_state["record"]`
+holds once the notice is applied. The function clears `_normal_completion_ended` when it starts, so the kept facts
+are always those of the call that just ended.
+
+Nothing is kept for an error before the start write, for a hold set inside the call (also when a check of the held
+end refuses), for a hold seen after the call returned, for a fence refusal after a hold, for an interrupt outside
+`Exception` and for a returned response. A later call on the same engine drops what an earlier call kept. A fence
+refusal and a failure without a hold keep the closed error `normal completion invocation refused or unresolved`.
+The held end and its checks stay as they are, and the normal path keeps its order.
+
+`ChatEngine.end_started_normal_completion(respond)` takes the end from the kept facts. It sits between
+`continue_normal_completion` and `load_normal_snapshot` in the source, because
+`tests/test_recovery_report_record.py` allows `append_recovery_report` only there. Without kept facts it raises
+`ValueError`. `ended_current()` has the terms of `held_current()`: the four lifetime identities (backend, `Agent`,
+claim, snapshot), the system prompt that carries the notice, and `context.qualify_completion`, which checks
+approval, the original job, the claimed token, the run record and the snapshot. The method calls
+`ended_current()`, then `respond` with a copy of `backend._normal_original_result`, raises `TypeError` unless the
+result is a `ChatResponse`, appends the runtime recovery record with `append_recovery_report`, calls
+`ended_current()` again, clears the kept facts and returns the response. A refusal raises and keeps the facts, so
+the caller can ask again. A returned end spends them. The method invokes nothing and sets no hold. It adds no log
+line, no response action and no run-record field.
+
+The caller is `_resume_normal_prompt_body` in `src/amlas/app.py`. After a continuation error it writes the same
+final warning and builds the same `failed` event as before, then asks for this end and returns the `failed` event
+when the method refuses. When the method gives the end, the caller asks `_original_final_report_kept(run_id,
+session_hash)` and returns the `failed` event without storing the end if the answer is True; otherwise it returns
+the end. The answer is True when the verified read of the stored report returns the agent's own final response of
+the first worker, and when the stored report cannot be read or verified (see "Kept final report of the first worker"
+in `src/amlas/AGENTS.md`). Why: a continuation that failed after its start write left a
+finished fine-tuning job without a report, and no later resume could claim the run. A fence refusal that no hold
+preceded counts as such an error, because one failed read at a fence would otherwise end a run of hours without a
+report; the end still needs the durable completion qualification to pass. Regression:
+`tests/test_normal_resumed_run_error_end.py`.
+
+### Cause of a held restore admission (added 2026-11-25; changed 2026-11-27)
 
 `InputAdmissionReceipt` has one attribute outside its closed field list, its constructor and `to_dict`:
 `assessment`. The checker sets it when `_parse_response` read the native answer and the outcome is not
@@ -1048,8 +1135,9 @@ and the message. The wrapper calls `backend._admit_input` with the same text and
 of the history admission form in their order. The second history pass follows `context.claim_completion`,
 which writes the claim
 under `continuation` in the run record. A hold in that pass leaves the claim in the state `ready`, and the
-next restore takes it with the same token. A hold on the completion result, in the first history pass or in
-`load_normal_snapshot` leaves the run record and every stored object unchanged. When that call holds, it
+next restore takes it with the same token. Before a hold on the completion result, in the first history
+pass or in `load_normal_snapshot`, the engine writes nothing to the run record and stores no object. What the
+app can publish before it builds the engine is in `src/amlas/AGENTS.md`. When that call holds, it
 raises `_RestoreAdmissionHeldError` if the newest receipt is one that this call wrote, is an
 `InputAdmissionReceipt` for the same boundary and has the outcome `BLOCKED`, `ANONYMIZED` or `UNKNOWN`.
 `_RestoreAdmissionHeldError` is a subclass of `_InputAdmissionHeldError`. It carries the closed DATA of
@@ -1058,9 +1146,46 @@ being restored, counted from 1, with the completion result as the last message; 
 kinds from `text`, `toolUse`, `toolResult`, `reasoningContent` and `other`; the receipt's outcome and reason;
 and the receipt's assessment when it is a `GuardrailAssessment`. The DATA names the message. It does not say
 which text of the message was held. The role is `user` or `assistant`. The history form sends the role name
-as a text of its own. No other checked text is copied. No match, digest, guardrail identifier, tool name or
+as a text of its own when it sends the message text by text. A message that it sends whole carries the role
+inside that one text. No other checked text is copied. No match, digest, guardrail identifier, tool name or
 tool-use id is copied. Every other hold is raised as it is: a hold set before the check, a hold
 raised by the checker selection and a hold whose receipt another checker type wrote. The hold latch, its
 `AMLAS_INPUT_HOLD` line, the order of the checks and the refusal before the snapshot load are unchanged. The
 third send of the research results in `research_runtime_profile.py` is not wrapped. The app reads the DATA
 (see `src/amlas/AGENTS.md`). Regression: `tests/test_normal_restore_held_cause.py`.
+
+### Texts in the place of an answer (added 2026-11-28)
+
+`ToolBindingBackend.ERROR_TEXT_PREFIX` is the opening of the text of a turn whose agent call failed, and
+`ToolBindingBackend.WAITING_TEXT` is the text of a turn that paused for original work. Both stand in
+`tool_binding_backend.py` as class attributes. The failed call in `_chat_with_tools_once` writes the prefix and
+the text of the error, or the message of `diagnose_aws_error` when the error reads as a credential failure; that
+message starts with `CREDENTIAL_DIAGNOSTIC_PREFIX` of `src/amlas/config/bedrock_creds.py`. The paused turn in
+`_chat_with_tools_once`, in `_observe_pending_producer_once` and in `_observe_pending_model_once` writes the
+waiting text. Each of these four lines names the class attribute. `engine.py` writes the same waiting text for a
+paused continuation of the worker that took over; that report is stored under the pointer of the resumed run and
+is never read as a first report.
+
+`ToolBindingBackend.CONTINUATION_CLOSED_TEXT`, `ToolBindingBackend.ACQUISITION_PENDING_TEXT` and
+`ToolBindingBackend.CASE_UNKNOWN_TEXT` (added 2026-11-28) are three fixed texts of a turn that lists no tool.
+`chat_with_tools` returns the first for a further message to a backend whose original continuation has closed
+and the second while its model acquisition is still pending; it does not ask the model for either.
+`_await_original_case_failure` returns the third with the step that closes the wait for an evaluation case at
+its last failed observation. Each of these three lines names its class attribute.
+
+`ToolBindingBackend.stands_in_for_an_answer(message)` reads a rendered turn message with the same definitions.
+It returns True when the message starts with `ERROR_TEXT_PREFIX` or `CREDENTIAL_DIAGNOSTIC_PREFIX`, when it
+equals `WAITING_TEXT` alone or after one line break, when it ends with an empty line followed by
+`WAITING_TEXT`, and when it equals one of the three fixed texts. Those are the forms that `render_agent_turn`
+gives a failed call, which lists no tool, a paused turn with or without tool lines, and the three turns
+without a tool. A message that is no text raises `TypeError`. The reader also matches an answer of the agent
+that shows no tool line and starts with one of the two openings or is exactly one of the three fixed texts,
+and an answer whose last paragraph is exactly the waiting text.
+
+Change a text only in its one definition. A writer never spells its text again. A new text that a turn carries
+in the place of an answer gets its own definition and a term in the reader. The caller is
+`_is_agents_final_response` in `src/amlas/app.py`. Why: the stored report of such a turn has the action
+`tool_agent_turn` and no field of its own, and a first report read as the agent's final response keeps the
+runtime from storing the error end, a hold or a guardrail intervention of the worker that took over (see "Kept
+final report of the first worker" in `src/amlas/AGENTS.md`). Regression:
+`tests/test_normal_resumed_run_error_end.py`.

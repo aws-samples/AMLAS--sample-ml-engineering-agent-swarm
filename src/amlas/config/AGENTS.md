@@ -78,6 +78,11 @@ by shell setup, CDK stacks, runtime discovery, and managed-job callers.
 
 - Qwen SFT registers IMAGE_URI/SOURCE_COMMIT/ADMISSION_DIGEST under AMLAS_QWEN_SFT and selected SSM suffixes. ENV-only startup snapshots carry no synthetic admission or required resource defaults.
 
+- [Added 2026-11-28] `CREDENTIAL_DIAGNOSTIC_PREFIX` in `bedrock_creds.py` is the fixed opening of the message
+  that `diagnose_aws_error` returns, and the function builds the message from it.
+  `ToolBindingBackend.stands_in_for_an_answer` reads the message of a stored report with the same constant.
+  Change the opening only in that definition.
+
 ## Work Guidance
 
 Read the repository instructions first. Preserve the default `amlas` regressions

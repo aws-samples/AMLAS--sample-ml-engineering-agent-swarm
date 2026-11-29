@@ -283,6 +283,19 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   the hint pauses 40 s (bounded by the remaining time minus 50 s) before it resumes, and that a
   single delivery, a direct call and the readiness stream path do not pause.
 
+- 2026-11-27. `test_normal_wake_stream_journal.py` runs the real stream handler over the rows the product writes
+  in the cold-restore fixture. It makes other revisions, states and a second job from the journal row. Fifteen
+  journal records (earlier and last records of the fine-tune job, records of a second job without a route, a
+  refused and an unclear create, records that do not fit their row) are answered `ignored` with no qualification,
+  table call, runtime call or row change, also when the qualification is lost. Without injected ports the entry
+  does not enter its client setup for them; for the run's own wake record it does, alone and behind journal
+  records. A malformed new or old journal image still fails the call before any read, alone and beside the wake
+  record. The wake record is still selected. It fails without the terminal hint or the route, is asked and fails
+  on `original_active`, `restoring`, `failed_transient` and `failed`, and is delivered only on `continuing` and
+  `completed`. A batch with journal records makes the remote calls of the wake record alone. The selection returns
+  no candidate for eleven made-up journal records and raises for twelve malformed images. A scripted runtime port
+  answers one closed first event. The tests establish no behavior on a deployed stream or a real runtime.
+
 - `test_normal_prepared_resume_route.py` drives the same-session ordinary resume
   selector over fresh actual accepted/prepared state. External TASK publication
   must precede the public loader outcome; no loader/graph hooks or successful
@@ -295,6 +308,208 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   distinct DATA must refuse, retain the changed row/exact artifacts and cause no
   additional execution. `test_normal_restore_diagnostics.py` covers the fixed
   checkpoint_promote stage with existing no-message/stack/payload assertions.
+
+- [Added 2026-11-27] `test_normal_unconfirmed_original_report.py` runs the full scripted run of
+  `normal_sft_cold_fixture.py` through the registered tools with one fault at the fixture's training service or
+  table. The three run cases are a lost answer, a request that never arrived and a failed write of the outcome.
+  The tests require the events `run_started` and `run_completed`, the action `input_admission_held` and the
+  admission status `held`. The message must be the fixed sentence, one space and the sentences that name the
+  job, written out by hand in the test. The job name appears twice; no ARN and no run id appear. The data keys
+  are those of every held end. `get_prompt_report` must return that report. The run's row must hold the prepared
+  pointer and the report pointer and no TASK pointer. At most one create request is sent and none again; nothing
+  is stopped. The journal holds `AMBIGUOUS` at revision 3 with the error class, or `CREATE_ATTEMPTED` at
+  revision 2. Only the one existing hold line is written.
+  A control requires that a create the service refused leaves a `REJECTED` record, no hold line and no added
+  sentence. Another test uses the prepared-only state of `_fresh_unpromoted_original`, whose first worker is held
+  because the write of its TASK checkpoint was refused with an `ACCEPTED` record: its stored report must be the
+  one sentence. The test then calls the worker's own save for each journal state. `CREATE_ATTEMPTED` and
+  `AMBIGUOUS` with a snapshot give the exact `ValueError` with the loader's text, and the reader names the job.
+  With another loader check failing beside it, with `RESERVED`, `REJECTED` and both states without a snapshot,
+  no job is named. Unit cases require that only the exact marked refusal names a job, and that the added
+  sentences need a note of the current turn and a plain job name.
+  These 5 tests cover 7 cases. Before the change 6 cases fail: the three run cases at the message, three at
+  names that do not exist yet. The refused-create control passes before and after.
+  Ten more tests with 31 cases use the prepared-only state of `_fresh_unpromoted_original` with the journal
+  record left `ACCEPTED`, `CREATE_ATTEMPTED` or `AMBIGUOUS` and the run's row with or without the first
+  worker's report. For the run's own job that ended `Failed` or `Stopped` (9 cases) the tests require that a
+  resume answers `restoring` then `completed`, that the run's row gains the report pointer and nothing else
+  changes, and that one report object is stored. The message and data are written out by hand. The service's
+  reason text is never copied. No model is called and no job is created or stopped. A second request
+  answers `completed` in the same process and `restoring` then `completed` in a new one, and writes
+  nothing. The status answers `available` with `run_state` `ended` for an accepted record and stays
+  `unavailable` for a record without its outcome. Six cases cover five descriptions of an ended job
+  under the run's name that hold every recorded value and give one of them another value: another run
+  time limit, another role, another job ARN, another role beside an environment value, and another run
+  time limit beside one more name in the same field. Two cases cover a job that passes the restore
+  verification and holds one more setting, for a record without its outcome. The resume fails as
+  before while the job runs, when the journal record changed meanwhile and, changed 2026-11-28, once
+  the job has completed: six descriptions (a network configuration, a profiling option that is null or
+  an empty text, a spot option that is null, one more name with an empty mapping or with a null) each
+  give `failed` at `checkpoint_promote` with nothing stored, and once the service describes the job
+  without such a setting a later resume records the job and publishes the TASK checkpoint. Two cases
+  with thirty-two situations each require `failed` at `checkpoint_promote`,
+  unchanged stored rows and objects, and an `unavailable` report request. They cover a job that is not
+  there, cannot be read, is throttled, still runs under another request, differs by its tags alone, or was
+  read as `Failed` after the first tag read failed. They also cover a completed job whose description
+  lacks all request fields, one request field, the selected machine or the job's ARN, and a failed job
+  whose description lacks one request field. Five more require that the run stays open when a completed
+  job's description gives an empty ARN, lacks a value inside a request field, gives a request field in
+  another form, or holds other values beside values in another form, and when a stopped job's description
+  gives its environment in another form. Fourteen more, added 2026-11-28, require the same. One gives
+  another role beside a request field in another form: a value that differs does not hide one that
+  cannot be read. Nine give a
+  description that lacks a recorded value or holds a null or an empty text: an empty role for a
+  completed and for a failed job, an empty text inside a request field, a null under one more name in
+  a request field, another name in the place of a recorded value, a channel that lacks a value and
+  holds one more name, another role beside a null option, another role beside an empty text inside a
+  request field, and another run time limit beside a null under one more name. Four give a description that only holds something the run did not record: a
+  value under one more name in a request field, an environment value, a hyperparameter value and one
+  more entry in a recorded list. A later resume then takes the run's own running job and
+  publishes the TASK checkpoint. Six
+  cases require that a run whose first worker left a report keeps that report and answers `completed`
+  with nothing written. Two cases let the first worker's real TASK save land between the promotion's
+  refusal and the report write: one for the run's own job that ended `Failed`, one for a completed job
+  whose description does not match the recorded request. In both the report write is asked with the row
+  condition and refused, the request fails at `report_retention`, and the row holds a TASK pointer and no
+  report pointer. For the failed job the next request stores the report of a failed job through the path
+  of a run with a TASK checkpoint.
+  Unit cases cover the row check of the report publication, the reader of the end mark, and the refusal of
+  `_retain_prompt_report` for `_resumed` together with `_prepared_only`, with no publication call. A last test
+  requires that the first event of a resume after the end is one the callback function acknowledges and
+  that the stream record of the report write is no record it acts on, while the record of a TASK
+  checkpoint is.
+  With the product code of the held report alone, 29 of these 31 cases fail; the two cases of what is no
+  end pass before and after.
+  [Added 2026-11-28] Two more tests with 12 cases pin that an end needs positive proof. Eleven cases give
+  one fresh run each a changed description of its own completed job: an empty role, an empty text inside
+  a request field and a null under one more name in a request field, each for an `ACCEPTED` and an
+  `AMBIGUOUS` record; another name in the place of a recorded value; a channel that lacks a value and
+  holds one more name; a value under one more name in a request field; an environment value; a
+  hyperparameter value. The resume answers `restoring` then `failed` at `checkpoint_promote`, every
+  stored row and object is unchanged and the report request stays `unavailable`. Then the service
+  answers in full: a later resume in a new process publishes the TASK checkpoint, the journal reads
+  `ACCEPTED`, the report request is still `unavailable` and no job is created or stopped. One unit test
+  reads `_other_request` on the recorded description of a real job and its stored request in
+  `fixtures/sagemaker_training_tag_read_real.json`. The answer is False as recorded, False with each
+  recorded value removed, emptied or made null, also beside another role, and True with each recorded
+  value changed. Inside one field a value that differs gives True, and False once a later value of the
+  same field is missing or in another form. Another ARN
+  gives True; an empty and a missing ARN give False. Six additions that the run did not record give
+  False, and True beside another role. A null or an empty text under a name the run did not record
+  gives False, also beside another role. On the source before this change 17 cases of this file fail:
+  these twelve, the two cases of what is no end, the two cases of the job with one more setting, and
+  the last test of this file.
+  [Added 2026-11-27] One more test follows the held report's sentence on the one automatic attempt. The run
+  has only its prepared checkpoint, an `AMBIGUOUS` record and a completed job. A first resume request meets
+  a throttled tag read: it answers `restoring` then `failed` at `checkpoint_promote`, neither event is one
+  the callback function acknowledges, and nothing is stored. A later resume request in a new process
+  (`child` of `test_normal_sft_cold_continuation.py`) records the job with one transition to `ACCEPTED` at
+  revision 4, publishes the TASK checkpoint, loads one snapshot, invokes the agent once and ends with the
+  final report; no job is created or stopped, and the first worker's report pointer is unchanged. The test
+  passes before it was added to the tree. It fails on a changed copy in which the promotion loads only an
+  `ACCEPTED` record, and on one that treats an ended job as an end without comparing its request. It
+  passes on a changed copy that treats a failed read as an end; the test of what is no end fails on that
+  copy. It does not send the completion event itself: the delivery of
+  that event is the subject of `test_normal_unconfirmed_original_promotion.py`.
+  [Added 2026-11-28] A last test sends five resume requests in a row, each in a new process, to a run with
+  an `AMBIGUOUS` record, no report and a completed job. Each request meets a description that lacks a
+  recorded value or holds a null or an empty text, answers `restoring` then `failed` at
+  `checkpoint_promote` and stores nothing. A later request in a new process (`child`), with the full
+  description, records the job, publishes the TASK checkpoint and ends with the final report; the run's
+  row then holds the report of the worker that took over and no first report. The file now holds 19
+  tests with 52 cases.
+  The tests do not prove a lost answer of the real training service, the loss of a real worker, a deployed
+  run or a deployed callback function.
+
+- [Added 2026-11-27] `test_normal_unconfirmed_original_promotion.py` uses the full scripted run of
+  `normal_sft_cold_fixture.py` and the prepared-only state from `_fresh_unpromoted_original` in
+  `test_normal_prepared_promotion.py`. The run submits its fine-tuning job through the registered tools.
+  The first worker ends with only the prepared checkpoint stored. The tests rewrite the job's one journal
+  record to `CREATE_ATTEMPTED` with a snapshot at revision 2, `AMBIGUOUS` at revision 3 with an error class,
+  `REJECTED`, `RESERVED`, or `CREATE_ATTEMPTED` or `AMBIGUOUS` without a snapshot. They add no job, row or
+  checkpoint. The fixture's training service answers descriptions in the recorded shape of real jobs: the
+  request fields, the service's own state fields, `EnableManagedSpotTraining` false and `ProfilingStatus`
+  `Disabled`.
+  The 15 tests cover 21 cases. For a `CREATE_ATTEMPTED` or `AMBIGUOUS` record whose job verifies as
+  `InProgress` or `Completed`, the tests require that `promote_prepared_task` moves the same record to
+  `ACCEPTED` with one conditional write. The revision rises by one, the error class clears and the row
+  status is `RUNNING`. They require two journal reads and a TASK checkpoint with the prepared bytes. Only
+  `DescribeTrainingJob` and `ListTags` reach the service. No job is created or stopped, no input object is
+  staged and no model is called. A second promotion changes and writes nothing.
+  If another worker's identical write lands first, or the answer to the applied write is lost, one read
+  settles the failure. The tests require one row transition, three journal reads and the TASK published.
+  If the write never reaches the table, an `ACCEPTED` record with another snapshot stands under the name,
+  or the first worker's own `AMBIGUOUS` write lands first, the tests require the loader's refusal after
+  two journal reads and no publication. The next promotion records the job from the record as it then
+  stands.
+  If the selected fine-tuning catalog changes while the journal write is on its way, the promotion fails
+  with the catalog-changed cause before the TASK save, because its own recheck runs again after the write.
+  If the run's row changes during the write, the promotion fails with the record-changed cause and the
+  changed row stays. In both cases no TASK is published and the journal row is `ACCEPTED`. After the row
+  change the next promotion continues an accepted run.
+  `RESERVED`, `REJECTED` and both records without a snapshot require the loader's refusal before any job
+  read, and no write.
+  A job that is not this run's request is never recorded. Another session's tag, one tag more, another
+  role and a longer run time fail the restore verification. A network configuration, a checkpoint
+  location, a retry strategy, managed spot training, a profiler, an unknown option and an unset option of
+  another type pass the restore verification and are refused by the closed check. The run's own job that
+  ended `Stopped` or `Failed` and a job that is not there yet are not recorded either. A job of another
+  run whose name differs only in the last character is never read. In that case and when the job is not
+  there yet, the tests require the service to be asked to describe only the run's own job name. After
+  each of these the journal row, the run's row and the stored objects are unchanged and no journal write
+  was attempted. Once the service shows the run's own job, the promotion records it. This test runs once
+  for a `CREATE_ATTEMPTED` record and once for an `AMBIGUOUS` record to require the closed check and the
+  other refusals for both.
+  The tests require the loader's refusal from `save_admitted_task` for a `CREATE_ATTEMPTED` or `AMBIGUOUS`
+  record, with no job read and no write: the submitting worker's own save records nothing. An `ACCEPTED`
+  record is promoted with two journal reads, two descriptions with their tag reads and no journal write.
+  The changed rule is named through `resume_prompt_run` with a prepared checkpoint. `RESERVED`,
+  `REJECTED` and both records without a snapshot answer `resume_state` `failed` at `checkpoint_promote`
+  and write nothing. For `CREATE_ATTEMPTED` and `AMBIGUOUS` the status read answers `unavailable` and
+  writes nothing; the resume records the job, publishes the TASK and returns one status event, never a
+  failed restore at the promotion.
+  One case resumes in a new process (`child` of `test_normal_sft_cold_continuation.py`, the fit pilot
+  script). The first worker left only the prepared checkpoint and its report, the journal is `AMBIGUOUS`
+  and the job has completed. The replacement answers `restoring`, `run_started` and `run_completed` and
+  creates or stops nothing. The journal row is `ACCEPTED` at revision 4. The report request returns the
+  replacement's final report. The first worker's report pointer and the prepared pointer stay unchanged.
+  The row holds the TASK pointer and the replacement's own report pointer.
+  One test with two cases, for a `CREATE_ATTEMPTED` and an `AMBIGUOUS` record, uses the fixture
+  `_fresh_actual_task_stream` of `test_normal_wake_stream_transition.py` and leaves the journal record
+  unconfirmed before the fixture's steps. The training service returns a completed job in the recorded
+  shape. The fixture gives the terminal event of the job to the callback function, which retains the hint
+  and asks the runtime once to resume the run. The fixture then runs `promote_prepared_task`. The test
+  requires that one transition moves the journal row to `ACCEPTED`, that only `DescribeTrainingJob` and
+  `ListTags` reach the training service, and that the only change to the run's row is the added TASK
+  pointer: the old image holds the prepared pointer and no TASK pointer. The test sends the stream record
+  of that change to the callback function. It requires a second resume request for the same run and
+  transport session, a closed response body, no model call, no job created or stopped, and no stored row
+  changed by the delivery. The test does not show that a terminal event whose delivery fails is sent
+  again.
+  On `fixtures/sagemaker_training_tag_read_real.json` the description of the completed fine-tuning job is
+  closed against its stored request. Each of 14 single additions or changed values and the removal of any
+  of the nine request fields opens it. A recorded request with one field more, or without `Tags`, is
+  never closed. The six recorded answers of one job from `Pending` to `Stopped` hold only field names the
+  check knows, with both unset options off. One test reads the adapter's `status()` with `ast` and
+  requires its tuple `fields` to equal the nine request field names of the closed check.
+  Another test parses every module of the `amlas` package with `ast` and requires the following. Exactly
+  one call in the package passes the keyword `unconfirmed`. The call invokes `_original` directly in
+  `NormalRunContext.promote_prepared_task` in `normal_run_checkpoint.py`. The keyword value is the
+  constant `True`. The `unconfirmed` parameter of `_original` is keyword-only. Its default is `False`.
+  The module has more than one call to `_original`. No call to `_original` in the module passes a
+  mapping (`**`). The module has exactly one call to `_confirm_original`. That call is in the same
+  method. In the module, the names `_original` and `_confirm_original` are read only as the functions of
+  these calls. The test fails when another caller passes the keyword or calls `_confirm_original`. This
+  includes a caller that meets only `ACCEPTED` records today.
+  On the release before this change 18 cases fail: every case that needs the job recorded, the three
+  that read the new names and the one that reads the call sites. Three pass before and after: the early
+  refusals, the first worker's save and the promotion of an `ACCEPTED` record.
+  The tests do not prove a lost answer of the real training service, native permissions, the loss of a
+  real worker or how soon the service shows a new job. After the promotion the in-process answer may be
+  `available` for the pending job or `unavailable` from the loader, as
+  `test_normal_prepared_resume_route.py` allows.
+  `test_normal_durable_registered_reload.py` pins the sha256 of `normal_run_checkpoint.py`; the pin holds
+  the changed file's hash.
 
 - `test_normal_prepared_promotion.py` uses actual fresh accepted/prepared SDK
   prerequisites and a refused original TASK CAS to require exact idempotent
@@ -605,9 +820,52 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   report; another session, whose resume answer must equal the answer for a run that does not exist; a
   deployment whose approved actions lack fine-tuning, where resume ends with `failed` at `run_prepare`; and a
   run that the original worker finished in the fine-tuning stage, on the cold fixture, whose status is
-  `available` while the job runs and `unavailable` after the run finished.
+  `available` while the job runs and, since 2026-11-27, names the ended job and the stored report with no
+  ended key after the run finished.
   The fixtures cover scripted runs only. They prove nothing about native storage or a deployed run.
   `test_normal_durable_registered_reload.py` is re-pinned for the changed bytes of `normal_run_checkpoint.py`.
+- [Added 2026-11-27] `test_normal_run_status_after_fine_tune.py` covers what the passive status answers once
+  the fine-tuning job of a normal run has ended. `normal_run_status_answers.py` spells out the expected
+  answers by hand (`unavailable`, `ended_keys`, `job_ended`, `run_ended`); the three older files named below
+  use it too.
+  The light cases read the captured original of `test_normal_sft_recovery_closed.py` through a fresh
+  configured route and make row variants and reports up in the test. They require the whole answer for a
+  `Completed` job with no report, with the first worker's report, and with a claimed and a started
+  continuation of schema 3 and 2; for a `Failed` and a `Stopped` job with and without the first worker's
+  report; for the runtime's end report under a `Failed` or `Stopped` job (the three ended keys, with
+  `ended_action` repeating the report's action `original_sft_ended` and a `message` without `final response`),
+  under a `Completed` job and beside a recorded take-over (no ended key); and for a stored final report of the
+  worker that took over with five response actions, three that the status repeats and two that read
+  `response_received`, where the job description must not be read. One case requires
+  the job's end time in UTC for an aware time in another zone and none for a naive time, a text and a missing
+  value. One case requires the closed `unavailable` answer for a continuation of schema 1, with a schema 3
+  control. Four cases compare every stored row and object before and after the read, allow only identity,
+  table and row reads and require no log record. Four cases change the row during the report read, by an added
+  entry and by a value whose decoded form compares equal while its stored bytes differ.
+  Four cases replace the job observation used for the answer with one whose mapped state differs from its
+  native status and require the closed `unavailable` answer, each beside a control that keeps the adapter's
+  own state and answers `available`. Two cases select fine-tuning settings for the deployment that differ
+  from the job's, one for a completed job and one for a stored final report, and require the status to
+  answer `unavailable`, each after a control that answers `available`, while `get_prompt_report` still
+  returns the kept report. All six fail on the unchanged code at their control.
+  The controls pass on the unchanged code as well: the running answers for `InProgress` and `Stopping`, also
+  with a damaged report pointer; the resume read in eleven row states, which must equal its earlier answer,
+  read no report and consult the approval as often as for the same row with a running job; a journal record in
+  four states that were never accepted; a restore validation whose first observation fails; a second
+  observation with an unmapped state; a report with one changed byte on either pointer; another session.
+  The cold cases run whole scripted runs on `normal_sft_cold_fixture.py`. One run takes over in the same
+  process: the pending answer, `job_ended` with the first worker's report, the take-over to its final report,
+  the ended answer with no job read, the report request, a poll under a busy mark that the test sets, the
+  resume read, and a final report with one changed byte. Two runs start the take-over and refuse its final
+  report, once after a submitted generation job, and require `continuation_invoking`. Two runs end the job
+  `Failed` or `Stopped`, let a replacement process write the end report and require the three ended keys with
+  `ended_action` `original_sft_ended`.
+  Changed with the behaviour, each a pin of `unavailable` for the passive status after the job had ended: one
+  status read in `test_normal_run_ended_status.py`, three in `test_normal_resumed_run_held.py` and four in
+  `test_normal_restore_held_cause.py`. `test_normal_durable_registered_reload.py` is re-pinned for the changed
+  bytes of `normal_run_checkpoint.py`.
+  The fixtures establish source behaviour over neutral native ports. They prove nothing about native storage
+  or a deployed run.
 - [Added 2026-11-23] `test_held_report_guardrail_assessment.py` uses scripted prompt runs and the SDK's real
   `BedrockModel` over a stub client that replays one guardrail stop.
   It covers a stop on the first model call and on the call after a tool cycle, each with a blocked policy trace
@@ -653,8 +911,8 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The fixture proves nothing about a deployed guardrail, another guardrail tier or a full chat
   turn.
 
-- [Added 2026-11-25] `test_history_admission_form.py` uses scripted guardrail answers in the shape
-  of the recorded answers of `test_input_admission_supplementary_characters.py`.
+- [Added 2026-11-25; changed 2026-11-27] `test_history_admission_form.py` uses scripted guardrail
+  answers in the shape of the recorded answers of `test_input_admission_supplementary_characters.py`.
   The tests call no native API, model or network. Every value is the test's own.
   User and assistant text must reach the checker as its own characters, not as JSON.
   A tool result content list must reach the checker as one compact JSON text, including `[]` for
@@ -689,9 +947,11 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The plan must send no part text and count no empty string or null. The message must stay unchanged.
   The 2 restore cases cover pending and completed restores. A scripted guardrail blocks a text that
   contains the name of an extra field in the third stored message. Each restore must be held with a
-  `HISTORY_TEXT` receipt with outcome `BLOCKED`. The guardrail must receive every text of the first
-  two messages and then the whole third message. The conversation must stay unloaded. The restore
-  must make no completion claim. The cause of the hold must name message position 3 and the role `user`.
+  `HISTORY_TEXT` receipt with outcome `BLOCKED`. In the completed case the guardrail first receives
+  the completion result, which the case does not compare. After that, and from the start in the pending
+  case, the guardrail must receive every text of the first two messages and then the whole third
+  message. The conversation must stay unloaded. The restore must make no completion claim. The cause of
+  the hold must name message position 3 and the role `user`.
   In the 1 chat-turn case, a refusal based on an extra field name in an earlier assistant message must
   hold the turn before any model call. The guardrail must receive the question, the two texts of the
   first earlier message and the whole second message, in that order. The caller's history must stay
@@ -699,9 +959,11 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The 2 further restore cases, pending and completed, put a reasoning block whose redacted value is an
   object first in the second stored message, an `assistant` message. A scripted guardrail blocks a text
   that contains the name inside that object. Each restore must be held with a `HISTORY_TEXT` receipt with
-  outcome `BLOCKED`. The guardrail must receive the two texts of the first message and then the whole
-  block. The conversation must stay unloaded. The restore must make no completion claim. The cause of the
-  hold must name message position 2 and the role `assistant`.
+  outcome `BLOCKED`. In the completed case the guardrail first receives the completion result, which the
+  case does not compare. After that, and from the start in the pending case, the guardrail must receive
+  the two texts of the first message and then the whole block. The conversation must stay unloaded. The
+  restore must make no completion claim. The cause of the hold must name message position 2 and the
+  role `assistant`.
   In the 1 further chat-turn case, the same block comes first in the second earlier message. The
   guardrail must receive the question, the two texts of the first earlier message, the role name of the
   second and then the whole block, in that order. The refusal must hold the turn before any model call
@@ -969,9 +1231,9 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   runtime recovery record. They require `resumed_report_checkpoint_ref` and a readable report. They require the
   first worker's `report_checkpoint_ref` to match its value before the resume request. The held report is stored
   beside the first worker's report. A later resume in the same process answers `completed`. The status request
-  answers `unavailable`. One case stops the model call after a tool cycle that submits one generation job. The
-  held report lists no tool and names no job. The tool-cycle case also requires the status request to answer
-  `unavailable`.
+  answers that the run has ended (changed 2026-11-27; it answered `unavailable`). One case stops the model call
+  after a tool cycle that submits one generation job. The held report lists no tool and names no job. The
+  tool-cycle case also requires the status request to answer that the run has ended.
   The case with the recorded shape replays `RECORDED_STOP` of `test_held_report_guardrail_assessment.py`. Its
   output assessment holds a blocked e-mail entity. Its personal-data policy has `piiEntities` and no `regexes`
   key. The trace also holds an input assessment with only details and metrics. The case requires
@@ -1014,9 +1276,206 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The full-run cases need the full scripted fixture. It covers scripted runs only. It proves nothing about a deployed
   run.
 
-- [Added 2026-11-25] `test_normal_restore_held_cause.py` covers the status and resume answers when the
-  guardrail's input check holds the restore of a run after its worker was replaced. The scripted guardrail
-  answers have the shape of the recorded native answer.
+- [Added 2026-11-27; changed 2026-11-28] `test_normal_resumed_run_error_end.py` covers the error end of a resumed
+  run in 180 cases.
+  Forty-three cases use the runtime entry, the full scripted fixture and a durable run record. A model call fails on
+  the first call of the replacement worker. Another fails after a tool cycle. A fence refuses the first model call
+  after one failed qualification that no hold preceded: the model is not asked, and the run ends with the report.
+  One transient model error heals on
+  its retry, and the run reaches the model's final text. Another still fails after three retries and gives the
+  error end; the fixed sentences of its report hold no `retr`, so the report cannot say that nothing was retried.
+  A `RuntimeError` after the model's last answer gives the error end, and the report leaves that answer
+  out. Later requests in the same process get `completed` and the same report, and they start and write nothing. A
+  process without resume memory gets `failed` at `snapshot_load` and writes no second report. One case sends a status
+  request after the error end. It requires the whole answer to equal the answer written out by hand for
+  `original_sft_ended`, with `progress.state` `final_report_stored`, `progress.report` `resumed` and a `message` of
+  exactly `This run has ended.` followed by the unchanged continuation, without `final response`. It requires
+  `get_prompt_report` to return the report of the error end and a process without a resume record of the run to give
+  the same status answer. Under a busy mark that the test sets, `get_prompt_run_status` keeps `progress` without an
+  ended key and `get_prompt_report` answers `unavailable`. None of these requests asks the model, submits a job,
+  builds an engine or writes a row or an object. The case fails on a source whose `_ended_keys` reads
+  `response_received` for `original_sft_ended`. The report is stored
+  when the caller closes the stream after its first event. Seven changes during the failed call each leave
+  `failed` and no report: backend, `Agent`, claim, snapshot, system prompt, approval and continuation token. One
+  case refuses the report retention. An error before the start write stores nothing, and the next resume continues
+  the run. Three restore cases cover a refusal, a transient error that is retried in the same request, and an
+  input hold that reads `restore_held`. Three more controls end with `failed` and store no report of the
+  resumed run; none asks the model or submits a job. In the first, a callback sets the input hold before the
+  fence of the first model call, and the fence refuses. In the second, another worker wins the start write
+  first, and the record keeps that worker's token. In the third, a worker without resume memory finds that
+  another worker started the invocation and that no report exists: it answers `restoring`, then `failed` at
+  `snapshot_load`, and writes nothing. Each of the three fails in a changed copy of the source: one whose fence
+  always records that no hold preceded it, one that builds the report although the engine refuses the end, and
+  one that writes the report when the completion claim is refused.
+  Twenty-one cases check the engine alone. Twenty use the declared continuation of `test_recovery_notice.py`
+  through `declared_continuation` of `test_normal_resumed_run_held.py`, and one reads the source of the function.
+  They require the order qualification, response, runtime recovery record,
+  qualification. A returned end spends the kept facts. A refused end can be asked again. A fence refusal that no
+  hold preceded takes the error end. Eight ends leave nothing to take: no invocation, a returned response, the
+  held end, a held end whose check refuses, a hold seen after the return, a fence refusal after a hold, an
+  interrupt outside `Exception` and a refusal before the start write. Seven checks each refuse. A response that
+  is not a `ChatResponse` raises `TypeError`. A second call on the same engine is refused before the start write
+  and drops the facts that the first call kept, so the engine has no end to take. The source check requires
+  `fence` to store its reading of the hold inside its `with backend._input_lock:` block.
+  Thirty-three cases check the report builder and the resume body alone. They pin the exact message and data. Nine
+  original results without the facts of a completed job give no report, and the builder refuses each with its
+  own `ValueError`. The longest plain job name is reported. Five diagnostics outside the closed values give no
+  report. An engine without the method gives none and is never asked. The transient retry is checked with one,
+  two and three transient refusals and with a plain refusal. The resume body is checked with an engine that
+  returns the end and with one that refuses. One case writes out the unchanged content of the `Failed` or
+  `Stopped` report.
+  The error text is a token that the test builds. No answer and no line of the product's loggers may hold it.
+  Where a request must write nothing, the cases compare every row and the sha256 of every object in the two
+  object stores of the fixture. The case of the process without resume memory and the third control fail in a
+  changed copy of the source in which every restore stores a new object.
+  Without the change 52 cases fail: 51 cases of the error end and the status case. The 17 controls pass: the seven
+  changes, the refused retention, the healed
+  retry, the error before the start write, the three restore cases, the three controls named above and the
+  `Failed` or `Stopped` report.
+  Three of the runtime-entry cases cover a final report that the first worker stored. In the first, the first
+  worker finishes the run, a process without resume memory gets `resume_prompt_run`, and the first model call of
+  the continuation fails. The case requires `restoring`, `run_started` and `failed` in that order and no response.
+  Both object stores hold the same objects as before the request, the run's row differs only by `continuation`
+  with `invocation_state` `invoking`, and every other row is unchanged. `get_prompt_report` returns the first
+  worker's final report unchanged. The status answer equals the answer written out by hand for `Completed`,
+  `continuation_invoking` and `original`, without an ended key. A later `resume_prompt_run` of the same process
+  repeats `failed`, and one of a process without resume memory answers `restoring` and then `failed` at
+  `snapshot_load`; neither writes anything. In the second case the run's row holds no first report pointer: the
+  run gets the report of the error end, and the status reads `ended` with `original_sft_ended`. In the third the
+  first worker's report is a hold with action `input_admission_held`, and the report of the error end is stored
+  beside it. Two of the resume-body cases cover the same decision. One requires the body to return `failed` when
+  a final report is kept, after the engine gave its end, and to read the stored report once for the run and its
+  session. The other requires that the stored report is not read when the engine refuses the end.
+  Two more runtime-entry cases cover a late continuation that a guardrail stops. The first worker finishes the
+  run, and a process without resume memory gets `resume_prompt_run`. In one case the trace of the stop names a
+  blocked policy, and the call ends with a hold. In the other it names none, and the call ends with a guardrail
+  intervention. Each case requires `restoring`, `run_started` and `failed`, the final warning line and no report
+  pointer of the resumed run. Both object stores hold the same objects, the row differs only by the started
+  `continuation`, `get_prompt_report` returns the first worker's final report, and the status answer equals the
+  answer written out by hand for `Completed`, `continuation_invoking` and `original`. Five more resume-body
+  cases cover a response that the continuation returns. A returned hold and a returned guardrail intervention
+  each give `failed` when a final report is kept; the stored report is read once and the engine refuses an end.
+  Each is returned unchanged when no final report is kept. A returned final response is returned without a read
+  of the stored report. On a source without the check of the returned response, the two runtime-entry cases
+  fail because a report pointer of the resumed run is written, the four hold and intervention cases of the
+  resume body fail, and the final-response case passes.
+  Fourteen cases check `_original_final_report_kept` alone over declared reads. Five response actions: two are
+  kept and three are not. A run without a stored report keeps nothing, in two forms. A report that cannot be
+  read or verified counts as kept, in three forms. Five cases cover the retry: one, two and three transient
+  refusals of the verified read, and one and three transient refusals of the presence read.
+  On a source without `_original_final_report_kept`, the first of the three runtime-entry cases fails because a
+  report pointer of the resumed run is written, the sixteen cases that name the function fail, and the two
+  controls pass.
+  Three more runtime-entry cases cover a first report that cannot be verified: the first report pointer of the
+  run's row names another content hash. In two of them a guardrail stops the first model call of the worker that
+  took over, once with a trace that names a blocked policy (a hold) and once with a trace that names none (a
+  guardrail intervention). `get_prompt_report` answers `unavailable` before the resume request. Each case requires
+  `restoring`, `run_started` and `run_completed` with the action of the stop, the report under
+  `resumed_report_checkpoint_ref`, an unchanged first report pointer, the stored report from `get_prompt_report`,
+  the status answer written out by hand for an ended run with that action, and no new job. On a source that asks
+  with the default answer for a doubt, both fail because no report of the stop is stored. In the third case the
+  first model call of the worker that took over fails. The case requires `restoring`, `run_started` and `failed`
+  at `continuation`, no report pointer of the resumed run, a row that differs only by the other content hash and
+  the started `continuation`, the log lines of every failed continuation, `unavailable` from `get_prompt_report`
+  and the closed `unavailable` answer of the status.
+  Eight more cases check `_original_final_report_kept` over declared reads. Six call it with `in_doubt=False`: a
+  final response is kept, also after one transient refusal and one pause; a hold, unselected native storage, a
+  refused read and three transient refusals keep nothing; the run's row is never prepared and its presence read
+  is never asked. Two give it a returned report without a `response` key: the answer is True with the default
+  and False with `in_doubt=False`. The four resume-body cases of a returned hold or intervention also require
+  that the body asks with `in_doubt=False`.
+  Two more runtime-entry cases are controls for a run whose first worker left no report. The run's row names no
+  first report pointer, and a guardrail stops the first model call of the worker that took over, once with a
+  hold and once with a guardrail intervention. Each case requires the stored report of the stop as in the two
+  cases above and no first report pointer afterwards. One more case writes out the response actions of the
+  status's own table and requires that `_reads_as_final_response` reads `input_admission_held`,
+  `guardrail_intervened` and `original_sft_ended` as no final response and `response_received` as one, so
+  that a word added to that table fails a test.
+  Seventy-one more cases cover a first report that holds a text of the product in the place of an answer: the
+  text of a turn whose model call failed, which starts with the error prefix or is the credential message, and
+  the waiting text of a paused turn. Nine use the runtime entry. In three, the model call of the first worker
+  that receives the result of the job fails, so the first report is the error text with the action
+  `tool_agent_turn` and no tool. A process without resume memory gets `resume_prompt_run`, and the continuation
+  fails on its first model call, is held by a guardrail stop or ends as a guardrail intervention. Each case
+  requires `restoring`, `run_started` and `run_completed`, the report under `resumed_report_checkpoint_ref`, an
+  unchanged first report pointer, every earlier object unchanged and exactly one new object, the new report from
+  `get_prompt_report`, the status answer written out by hand for an ended run with the action of the new report
+  and no new job. The error case requires the fixed sentences of the error end. A fourth case raises an error
+  that reads as a credential failure, so the first report is the credential message, and requires the error
+  end. In three more the first report holds the waiting text, stored through the runtime's own retention: once
+  the bare sentence with `warm_model_continuation` in its data, once below a tool line without that key. The
+  take-over fails, is held or ends as an intervention, and its end is stored. Two controls let a guardrail
+  intervention end the first worker's last call; a late continuation that fails or is held stores its end.
+  Fifty-four cases check `_original_final_report_kept` over declared reads, for the default `in_doubt` and for
+  `in_doubt=False` unless said. Ten messages of the product keep nothing: the error text, also with an empty
+  error, with two lines and with the word of a refused wait in its data; the credential message; and the
+  waiting text alone, below a tool line, each of these two also with the word of a failed wait in its data, and
+  after one line break. Nine answers of the agent are kept: a plain answer, also with `continued_original` or
+  `terminal_failed` under `warm_model_continuation`; answers that quote the error prefix, the opening of the
+  credential message or the waiting text; an answer below a tool line that begins with the error prefix; an
+  answer that begins with the waiting text; and an answer whose last line, after one line break, is the waiting
+  text. Four answers that the rule takes for a text of the product are not kept: one without a tool line that
+  begins with the error prefix, one that begins like the credential message, one whose last paragraph is the
+  waiting text and one that is the waiting text. Two cases require that a text of the product keeps nothing
+  under another action word and that a closed action decides without a read of the message. Six cases give the
+  function a report whose message is absent, None or a number: the answer is True with the default and False
+  with `in_doubt=False`, after one read and no presence read.
+  Six cases check the backend. Three take the turn that `_chat_with_tools_once` returns for a scripted model
+  whose call fails, also with an empty error, and for a turn whose pause is declared. The text of each is
+  written out by hand, `ToolBindingBackend.stands_in_for_an_answer` reads its rendered message as True, and the
+  report keeps nothing. One does the same for an error that reads as a credential failure and writes out the
+  first line of `diagnose_aws_error` for a named profile and for none. One control requires that the turn of a
+  call that answered reads as an answer. One reads the sources: `tool_binding_backend.py` spells each of the
+  two texts in one string and names `ToolBindingBackend.ERROR_TEXT_PREFIX` twice and
+  `ToolBindingBackend.WAITING_TEXT` four times, and `bedrock_creds.py` spells the opening of the credential
+  message once. Two resume-body cases require that a waiting text or an error text that the continuation
+  returns with the action `tool_agent_turn` is returned unchanged without a read of the stored report.
+  On the source before this change, 46 of the 71 cases fail. Seven runtime-entry cases fail
+  because no report of the resumed run is stored. The twenty cases of the product's messages, the eight of the
+  four answers, the two of the other action word, three of the six cases of an unreadable message and the six
+  backend cases fail. The two intervention controls, the eighteen cases of kept answers, three cases of an
+  unreadable message and the two resume-body cases pass.
+  [Added 2026-11-28] Thirty-four more cases cover three fixed texts that the backend writes for a turn without
+  a tool: the text of a closed original continuation, of a model acquisition that is still pending, and of an
+  evaluation case left without a known outcome. Each text is written out by hand in the file. Nine cases use
+  the runtime entry: the first report holds one of the three texts with the action `tool_agent_turn`, stored
+  through the runtime's own retention, and the take-over fails, is held or ends as an intervention; each
+  requires the stored end as for the waiting text. The tests of the declared reads above gain four messages of
+  the product that keep nothing (the three texts, and the third also with `submission_unresolved` under
+  `warm_model_continuation`; eight cases), four answers that are kept (one that quotes a text, one that begins
+  with one, one whose last paragraph is one, one below a tool line; eight cases), one answer that is exactly a
+  text and is not kept (two cases) and three messages under another action word. Three cases take the turn
+  that the backend's own writer returns: `chat_with_tools` on a backend whose continuation is closed and on
+  one whose acquisition is pending, without a model call, and `_await_original_case_failure` at the last
+  failed observation, with the qualification of the pending producer declared. Each turn carries the
+  hand-written text and no tool, `stands_in_for_an_answer` reads its rendered message as True, and the report
+  keeps nothing for both callers. One case reads the sources: `tool_binding_backend.py` spells each of the
+  three texts in one string and names each class attribute twice, and no other module of the package spells
+  one. On the source before this change 26 of the 34 cases fail; the eight cases of kept answers pass.
+  [Added 2026-11-28] One more case reads the text of every `AgentTurn(...)` call in `tool_binding_backend.py`
+  and `engine.py`, each branch of a conditional as an expression of its own, and takes the expressions that
+  name `WAITING_TEXT` or hold a string with the opening of the waiting text. It requires exactly three of them
+  in `tool_binding_backend.py`, each the bare `ToolBindingBackend.WAITING_TEXT`. It requires exactly one in
+  `engine.py`, a plain string equal to `ToolBindingBackend.WAITING_TEXT` and to the text written out in the
+  test file, and no other string of `engine.py` holds that opening. It fails on all eight changed copies, each
+  with one changed line: four changed expressions and four changed spellings, one of each per writer. The
+  older source check fails on the three changed spellings in the backend and passes on the other five copies.
+  [Added 2026-11-28] A further case compares the whole text argument of each of the four `AgentTurn` calls
+  as source: the bare `ToolBindingBackend.WAITING_TEXT` for the backend's first writer, and for its other two
+  writers and the engine's writer the conditional that gives the waiting text when `_pending_pause_result`
+  reads the result as a pause and `_extract_final_text(result)` otherwise. The case before it reads each
+  branch alone and passes when the waiting branch can never be taken. The new case fails on twelve changed
+  copies with one changed line each: the eight of the case before it and four in which the waiting branch of
+  one writer is never taken (`if False and ...` in three writers, `... if False else ""` in the first), on
+  which the case before it and the older source check pass. It compares the whole text argument of each of
+  the four calls, in the order the calls appear in the file. The surrounding statements and the other
+  arguments are outside the comparison. A copy in which the backend's first two writers exchange their
+  arguments (three changed lines) fails this check and passes the other two source cases. A copy whose
+  first writer is never reached (`if False and paused:`) passes the three source cases and fails the paused
+  turn of `test_the_backend_reads_the_text_that_it_writes_in_the_place_of_an_answer`.
+- [Added 2026-11-25; changed 2026-11-27] `test_normal_restore_held_cause.py` covers the status and resume
+  answers when the guardrail's input check holds the restore of a run after its worker was replaced. The
+  scripted guardrail answers have the shape of the recorded native answer.
   The checker cases require the closed assessment beside the receipt of a blocked text and of a masked text,
   and none beside the receipt of an admitted text. They require the serialized receipt to keep its keys, the
   constructor to take no assessment, and a receipt rebuilt from its record to equal the original without one.
@@ -1053,14 +1512,26 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   status event. A restore that passes must drop the cause. Another session must get none. A busy run must
   answer `original_active` alone. A cause that cannot be rendered must leave the closed answers. One case
   replaces the record between the `failed` answer of a request and the event that follows it, and requires the
-  cause of that answer in the event.
+  cause of that answer in the event. Four cases require that a status answer which says that the run has ended
+  comes back unchanged after a held restore. They use answers written out by hand for a final response, a held
+  end, the error end and a `Failed` job with the runtime's end report. In the same cases an `available` answer
+  for a completed job whose run has not ended and the `unavailable` answer still get `run_state`
+  `restore_held`, `message` and `restore_hold`. Called directly, `_restore_held_answer` returns None for the
+  ended answer and adds the three keys of the hold to the same answer without its three ended keys. A resume
+  request inside the pause still names the cause, and the cases require no write, no model call and no job.
+  The four cases fail on a source that lays the hold over every `unavailable` or `available` answer.
+  The stored status read hands out its own copy of the ended answer, so they also fail on a source that
+  changes the `progress` of that answer in place.
   Four controls require the unchanged answers for a snapshot prefix that differs, a missing checkpoint, a hold
   without a verdict and a transient error.
   One case runs the full scripted fixture with the fit-only model. The first worker ends. The pending restore
   is held, and the status answer of the running job adds the three keys. The job completes. The restore is
   held again. The second request and the status answer name the same cause. The run record, every stored
-  object and the report stay unchanged. The scripted verdict then changes. The next resume continues the run
-  to its final report, and the status answers `unavailable` without the three keys.
+  object and the report stay unchanged. This case and the two cases of the full scripted fixture below compare
+  the objects of both object stores of the fixture. The case must fail in a copy of the source that stores one
+  more object when a restore loads the task checkpoint. The scripted verdict then changes. The next resume
+  continues the run to its final report, and the status says that the run has ended, without the three keys of
+  the hold.
   The case requires the role name of the held message among the checked texts. The cause gives that role name
   as `message_role`. No answer may hold a string of eight characters or more of the held message's content.
   No answer may hold a checked text of eight characters or more other than the held message's role name.
@@ -1073,10 +1544,25 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   the state `ready`. Every other row, every stored object, the report, the job counts and the model call
   count must stay unchanged. A second request inside the cooldown and a status request must name the same
   cause and write nothing. After the scripted verdict changes, the next resume must take the same claim
-  with the same token and continue the run to its final report.
+  with the same token and continue the run to its final report. The case must fail in a copy of the source
+  in which the completion claim stores one more object.
+  One more case of the full scripted fixture restores a run whose record names a prepared checkpoint and
+  no task checkpoint. The first worker's own publication of its task checkpoint ends before any write.
+  The job completes. The restore must publish the task checkpoint once, before its checks, and be held in
+  its second history pass. The run record must gain only `task_checkpoint_ref` and `continuation`, the
+  claim in the state `ready`. Exactly one stored object must be new: the task checkpoint, with the bytes of
+  the prepared checkpoint. The case compares the objects of both object stores of the fixture. Every other
+  stored object, every other row, the report, the job counts and the model call count must stay unchanged.
+  A second request inside the cooldown and a status request must name the same cause and write nothing.
+  After the scripted verdict changes, the next resume must publish nothing, keep the same task checkpoint,
+  take the same claim with the same token and continue the run to its final report. The case must fail in
+  a copy of the source that publishes again when a task checkpoint exists, in a copy that publishes
+  nothing and in a copy that writes a new claim token.
   One engine case requires the fixed message for a masked completion result, with the reason that the
-  completion result that the restore adds is never rewritten. It requires the blocked, masked and
-  no-verdict forms to name a stored message without a content block by its role alone.
+  completion result that the restore adds is never rewritten. For a hold of the completion result's own
+  check it also requires the fixed blocked message and the fixed no-verdict message, which both say
+  `text in message 5 of 5`. It requires the blocked, masked and no-verdict forms to name a stored message
+  without a content block by its role alone.
   One engine case masks the content list of the completion result in the first history pass. The result's
   own check sends the whole result, which is another text and passes. The case requires boundary
   `HISTORY_TEXT`, message 5 of 5, a `user` message with `toolResult`, and the fixed message with the reason
@@ -1978,6 +2464,75 @@ validate/save/private planning bind and legacy tabular contracts remain intact.
   job, log no restore line and leave the retained report unchanged. While the original is busy the answer stays
   `original_active`; after it finished, two resumes answer `completed`, which the stream Lambda's own parser treats as
   acknowledged; an original that ended before its SFT result (held) is still restored and continued.
+- 2026-11-27. `test_normal_first_worker_loss_after_result.py` covers a first worker that is lost after its model
+  received the fine-tuning result (a run with no worker stop). The first worker runs in the test process on the cold
+  fixture with a script that reloads the tuned adapter after that result; its transport DATA is copied inside the
+  worker's own call at a named point, and the second worker is a fresh process that `child` starts on that DATA with
+  this file's entry point. For the copy the test raises the interpreter's thread switch interval, which is best effort
+  and does not lock the stores; it takes the copy again, up to 20 times, when a store changes size under it. Lost
+  right after the create of the first generation job, or of the evaluation job, the run must finish: the resume
+  answers `restoring`, then one load, one invocation, one `normal_restore_completed` line and `invoking` at epoch 2;
+  the wake function's own parser leaves `restoring` unacknowledged and acknowledges `continuing` while the second
+  worker works and `completed` afterwards. Four training job names and one evaluation job exist in the end, none
+  repeated; only a generation or evaluation job that existed is asked for again, once, and adopted; no create call
+  names the fine-tuning job or the reload job; the report lies under the second worker's pointer and the next fresh
+  process reads it back; the run row's wake linkage is unchanged. The third case pins a known limit: lost while the
+  reload is being prepared (a create attempt at revision 1, no job), the reload request is answered `ambiguous`, no
+  create call is made, every observation is `UNKNOWN` until the product's cap for unresolved observations (the test
+  steps that clock), and the run ends with one `input_admission_held` report without generation or evaluation. In that
+  case every object under the fine-tuning job's output path must still be present with the same key, version and
+  bytes. When an unclear reload create can be settled, that case becomes the recovery test. The test compares the one
+  new report object with the pointer by key, version and the digest of its bytes. In all three cases the final message
+  must end with the run's runtime recovery record, with the record's heading appearing once and the worker's own text
+  before it. In the two finishing cases the final text must also stand before the record. The last line must name the
+  started run row's operation digest, SDK snapshot digest and task checkpoint digest and end with the task checkpoint
+  digest. Component evidence only: no session limit of a hosting service, deployed wake function, real model or real
+  job is shown.
+- 2026-11-27. `test_normal_continuation_loss_windows.py` has three more tests of refused resumes; its two earlier
+  tests are unchanged. The first is refused at the claim on a row whose continuation is `invoking`, in two cases: the
+  first process is still at work and no report exists, and the first process has finished and its report is stored.
+  The failed answer must name the stage `snapshot_load`. The second passes a claim that is still `ready` and loses its
+  one write to the run row, the conditional start write. The fixture refuses every conditional write to the run row,
+  and no other process wins the start. The stored row stays `ready` throughout the life of the refused process. The
+  start write carries no report pointer, and the failed answer must name the stage `continuation`. The third passes
+  the same `ready` claim. The test replaces the run row with the row exactly as a real process's start write from that
+  claim leaves it: `invoking`, with the same claim token and no report. The replacement occurs either when the tested
+  process enters its continuation or when its own start write reaches the table and the table's condition refuses that
+  write. When the tested process handles the failure, the stored row is `invoking`, a state in which the row alone
+  admits a report pointer from a worker that takes over. The failed answer must name the stage `continuation`. If the
+  row is replaced at continuation entry, the process must send no run-row write. If the row is replaced at the table,
+  its only run-row write must be the refused start write without a report pointer. All three must answer `restoring`
+  then `failed`, call no model, create no job, stop no job and leave every table row and every stored object as they
+  were. A process that passes the claim may send `run_started` between those answers. The tests compare stored objects
+  by key, version and the digest of their bytes. An added report object or a change to either report pointer counts as
+  a difference. `get_prompt_report` must find nothing where no report existed and must return exactly the first
+  process's report where it did; after the refused start write of the second test, the winner continues on the same
+  row and its report is the one read back. The first two of these tests use fresh processes through the existing
+  `child` modes. The third uses this file's own entry point for the child process. Component evidence only: two live
+  processes on one store and a deployed runtime are not shown.
+- 2026-11-27. `test_normal_wake_linkage_run_row_fields.py` guards the fields of the run row against the wake
+  function's linkage with three DATA tests on made-up rows. The loader reads each row from a one-row stand-in table.
+  The tests use no job or worker. The tests check both places that enforce the closed set of run-row fields in
+  `normal_run_checkpoint.py`: `_load`, through which every writer and the claim read the row, and
+  `_record_projection`, the pure row check behind the loader's two re-reads. The eight rows cover every state at or
+  after the task checkpoint that both places admit. They include the starting row at its task checkpoint, the claimed
+  row and the started row, each without a report pointer and with `report_checkpoint_ref`. They also include the
+  started row with `resumed_report_checkpoint_ref` alone and with both report pointers. The first test requires both
+  places and the wake linkage to accept all eight rows. Both places must refuse `resumed_report_checkpoint_ref` on the
+  row at its task checkpoint and on the claimed row, and must refuse an unknown field on every starting row with every
+  sample value. The second test tries each string constant of the module as a field name on every starting row with
+  nine sample values. A name counts as known when either place admits it or refuses it for its value. The known fields
+  are `continuation`, `report_checkpoint_ref` and `resumed_report_checkpoint_ref`, and the test must find each through
+  each place alone. Every known field must leave the wake linkage unchanged on every starting row on which either
+  place admits it. If no sample value satisfies a field, the test tries it on the rows where a place refuses it for
+  its value. The test fails if the linkage binds a field that either place admits, including a field that only one
+  place admits, a field admitted only beside a report pointer or a field bound only on a later row beside a
+  continuation or the other report pointer. The failure text names the field, the rows and both remedies. A field that
+  a place admits and that the linkage includes among its bookkeeping fields passes with no change to the tests. The
+  test does not find a name built at run time or a field admitted only together with a second field that none of the
+  eight rows carries. The third test requires the linkage to bind every field of the row at its task checkpoint except
+  `history`. `test_normal_first_worker_loss_after_result.py` asserts that a real row at its task checkpoint carries
+  exactly the starting row's fields.
 - 2026-11-10. `test_generation_capacity_rejection_retry.py` and `test_capacity_rejection_retry_pair.py` require a
   ResourceLimitExceeded rejection to be recorded with its code and a later identical submit to create again (rejected
   twice, created once, then reused), while ValidationException, AccessDeniedException, a rejected handle without the code

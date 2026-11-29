@@ -1351,20 +1351,14 @@ def _normal_readiness_candidate(record):
         }
     if new.get("record_kind") != {"S": "amlas-private-sft-operation-v1"}:
         return None
-    body = _stream_journal(new)
-    prior = _stream_journal(old) if old is not None else None
-    if (prior is None and body["record_revision"] == "0") or (
-        prior is not None
-        and (prior["record_revision"], prior["operation_digest"])
-        == (body["record_revision"], body["operation_digest"])
-    ):
-        return None
-    return {
-        "key": key,
-        "journal": body,
-        "job_name": body["job_name"],
-        "operation_digest": body["operation_digest"],
-    }
+    # A change of a job's journal row is never readiness: the run is woken by its own TASK record.
+    # Both images are still verified, so a malformed journal image is refused as before. A well-formed
+    # one is not selected, whatever its revision or state: a selected journal record failed for good
+    # once its row had moved on, or when its job had no wake route, and held its part of the stream.
+    _stream_journal(new)
+    if old is not None:
+        _stream_journal(old)
+    return None
 
 
 def _normal_stream_table(description, config, stream_arn, table_id=None):

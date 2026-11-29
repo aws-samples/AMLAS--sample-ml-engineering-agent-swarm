@@ -77,16 +77,76 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
 - Ended read (added 2026-11-23): `read_normal_run_status` is a second reader of the report object. For a row
   in stage `enrolled` that holds `report_checkpoint_ref`, `_ended_before_sft` verifies the report with
   `_verified_report` (exact version, digest, size, canonical bytes, closed shape), reads the row again,
-  requires it unchanged and qualifies once more, as the passive report read does. It projects the response
-  action into `input_admission_held`, `guardrail_intervened` or `response_received`. The status keeps the
+  requires it unchanged and qualifies once more, as the passive report read does. `_ended_keys` repeats the
+  response action when it is `input_admission_held`, `guardrail_intervened` or `original_sft_ended` and gives
+  `response_received` for every other action. The app writes `original_sft_ended` only for a row in stage
+  `sft`, so a row in stage `enrolled` that the app wrote reads one of the other three. The status keeps the
   `enrolled` answer and adds `run_state` `ended`, `ended_action` and `message`; the resume read returns that
   answer where it returned `unavailable`. This is a read-time projection. It writes nothing, changes no
   stage, pointer, ownership, lease, epoch or producer field, introduces no lifecycle state, and is no
-  completion proof for a resume. A row in stage `sft` is never read as ended: its original pointer may hold
-  the report of an early-ended original that a replacement continues. An unverifiable report or a changed
+  completion proof for a resume. `_ended_before_sft` never reads a row in stage `sft` as ended: its original
+  pointer may hold the report of an early-ended original that a replacement continues. What the status answers
+  for such a row once its job has ended is the next entry. An unverifiable report or a changed
   row gives the closed `unavailable` answer. That such a row is final rests on the worker order, as read
   from the code: `_associate`, the only step out of stage `enrolled`, has one call site, inside the run's own
   worker before that worker returns and retains its report. No test forces a late association.
+
+- Status after fine-tuning (added 2026-11-27): for a row in stage `sft`, the passive read (`resume` false) now
+  answers `available` with `found` true once the fine-tuning job has ended. `_pending` returns the progress
+  object and the three ended keys or None, and `read_normal_run_status` adds the keys to the answer. Two
+  branches of `_pending` call `_status_after_fine_tune`.
+  Ended first: a row that holds `resumed_report_checkpoint_ref` is answered right after the first recheck of
+  `_pending` (association, accepted journal record with its snapshot, catalog and row), before
+  `restore_original` and with no job or model-file read. The pointer is single assignment, `_load` admits it
+  only with `_replacement_started`, and the completion claim refuses a second take-over, so its verified
+  report is the run's final report. `progress` holds `schema_version` 2, `logical_run_id`, `stage` `sft`,
+  `native_job_arn`, `state` `final_report_stored`, `report` `resumed`, `lifecycle_verified` false and
+  `quality_success` false, and `_ended_keys` maps the report's action to `run_state` `ended`, `ended_action`
+  and `message`. `_ended_keys` repeats `input_admission_held`, `guardrail_intervened` and
+  `original_sft_ended`, and gives `response_received` for every other response action. `src/amlas/app.py`
+  reads the same three words through `_ended_keys` (`_reads_as_final_response`). What it keeps as the agent's
+  own final response is narrower, because it also reads the message (`_is_agents_final_response`; see "Kept
+  final report of the first worker" in `src/amlas/AGENTS.md`). The status still answers `response_received`
+  for a stored waiting text, error text or fixed text of a first worker when the run ended in its first stage,
+  before a fine-tuning job was associated, and the report can be read and verified. In the fine-tuning stage,
+  the status adds no ended keys if the only stored report is the first worker's. `_ENDED_TEXT` holds the
+  opening of `message`, one or two sentences, for each of the four words, and `_ENDED_NEXT` follows it. The
+  two reports that the app writes itself have the response action `original_sft_ended`, so their status
+  message starts with `This run has ended.` and names no final response. This answer states no job status.
+  Ended job: after the unchanged restore validation and job observation, a `verified` restoration whose job is
+  `Completed`, `Failed` or `Stopped` (the adapter's mapped state must agree) is answered where the read raised
+  `normal run original SFT is not freshly verified pending`. The restore validation stays in front of every
+  answer that states a job's status. `progress` then also holds `status` (the job's final status), `pending`
+  false and `training_end_time` (`_training_end_time`: an aware `TrainingEndTime` in UTC to the second,
+  `YYYY-MM-DDTHH:MM:SSZ`; None when it is absent, naive or no datetime), and no `disposition`. `state` is
+  `job_ended` without a continuation, and `continuation_ready` or `continuation_invoking` for a continuation
+  of schema 2 or 3, by its `invocation_state`. A continuation of schema 1 carries no start mark and is
+  refused. A recorded start proves the start and says nothing about work that goes on. `report` is `none`, or
+  `original` when `report_checkpoint_ref` holds a report that verifies; the word names the pointer, never the
+  writer. The three ended keys are added here only for a `Failed` or `Stopped` job whose row holds no
+  continuation and whose verified report has the action `original_sft_ended`, the end report that the app
+  writes for such a job; `state` stays `job_ended` and `ended_action` is `original_sft_ended`. A first
+  worker's report on that pointer is no completion
+  proof, also under a `Completed` job: a fresh process can still continue a run that its first worker
+  finished.
+  Every answer verifies the report it names with `_verified_report`, reads the row again and requires its
+  canonical bytes unchanged; the caller then qualifies once more. An unverifiable report refuses and never
+  falls back to the other pointer. A journal record that was never accepted, an unverified restoration, an
+  unmapped job state, a changed row, another session, a selected SFT catalog that differs from the job's and
+  a job observation whose mapped state differs from its native status keep the closed `unavailable` answer,
+  and so does the time in which the job is being submitted. The catalog check
+  (`normal run original SFT intent differs`) stands in front of both branches, so also in front of the
+  answer from a stored final report; `read_normal_prompt_report` does not consult the selected SFT catalog
+  and still answers. The adapter builds the mapped state from the native status, so only a replaced
+  observation can differ; a test replaces it. The resume read answers as before in every state, reads no
+  report and consults the approval as often as before. For a row without `resumed_report_checkpoint_ref`,
+  the answers for `InProgress` and `Stopping` are byte-identical to the earlier answers. A row that holds
+  that pointer is answered ended first whatever the job reads, with no job read; the product writes the
+  pointer only for the report of a worker that a resume request started after it had claimed the run of a
+  completed job. Nothing is written and no log call is added. The stored records hold no time of a
+  take-over, no step of the run after the job and no sign that a worker is alive, so the status states none
+  of these. Why: from the job's end on the status answered `unavailable`, so a caller could not tell a
+  working run from a finished or a lost one. Regression: `tests/test_normal_run_status_after_fine_tune.py`.
 
 - The two normal original/journal current callbacks select `_load`'s private
   immutable exact-raw projection. LRU4 retains only validated primitive DATA:
@@ -390,9 +450,140 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   an ACCEPTED original with a complete staged snapshot. Existing SFT restore rehashes
   exact versions, RUN/count and native request/tags. Current catalog, role, TableId,
   association and fresh resume policy qualify every read; UNKNOWN/ambiguous/held or
-  changed/missing records stay unavailable. Pending projection starts no new goal,
-  model, job, staging, Stop or SDK task and keeps lifecycle/quality flags false.
-  IDs/hashes/DTOs remain DATA, not authority or full parent provenance.
+  changed/missing records stay unavailable to the status read and the resume lookup,
+  which write nothing; only the promotion below records an outcome. Pending projection
+  starts no new goal, model, job, staging, Stop or SDK task and keeps lifecycle/quality
+  flags false. IDs/hashes/DTOs remain DATA, not authority or full parent provenance.
+- Unconfirmed submission at the promotion (added 2026-11-27): `_original` continues only an `ACCEPTED`
+  record by default. With `unconfirmed=True` it also returns a record that is `CREATE_ATTEMPTED` or
+  `AMBIGUOUS`; every other check of the loader stays for every record, so such a record must hold its
+  submission snapshot. Only `NormalRunContext.promote_prepared_task` passes the keyword. A resume runs the
+  promotion for a run that has a prepared checkpoint and no TASK checkpoint.
+  Order of the promotion: the loader; the unchanged checks of the prepared pointer, the prepared task and
+  the causal parent; the unchanged restore verification through clients limited to
+  `describe_training_job`, `list_tags` and S3 reads; the unchanged requirement that the restoration is
+  verified and the job is running or completed (a `Stopping` job counts as running, as before);
+  `_confirm_original`; then `save_admitted_task` as before.
+  `_confirm_original` first runs the promotion's recheck, which stood on that line before. For an
+  `ACCEPTED` record it returns, so that path makes the same calls as before. For a `CREATE_ATTEMPTED` or
+  `AMBIGUOUS` record `_description_is_closed` must hold, else it raises the loader's refusal
+  (`ValueError("normal native-bound original TASK is unavailable")`). It then calls the scoped journal's
+  `record_submission_outcome` with `ACCEPTED` and the record's job ARN: the journal's conditional
+  transition on operation digest, revision, state and the exact stored body. The revision rises by one,
+  the error code is cleared and the row's status attribute becomes `RUNNING`. On `CampaignStateError` one
+  `load_original` settles the write: a record that is `ACCEPTED` with the same operation digest and the
+  same submission snapshot continues (another worker wrote it, or the answer to an applied write was
+  lost); anything else raises the loader's refusal. The recheck runs again after the write. Other errors
+  (the run's row changed, another table incarnation) propagate as before. The write is not atomic with
+  the run's row: when the row changes during the write the promotion fails, the verified job stays
+  recorded, and the next resume continues an accepted run.
+  The closed check: the recorded request must hold exactly `Tags` and the nine fields `TrainingJobName`,
+  `RoleArn`, `AlgorithmSpecification`, `InputDataConfig`, `ResourceConfig`, `StoppingCondition`,
+  `EnableNetworkIsolation`, `EnableInterContainerTrafficEncryption` and `OutputDataConfig`; the
+  description must hold all nine; the adapter's `status()` compares their values and the tags, as before.
+  The only other top-level fields a description may hold are `TrainingJobArn`, `TrainingJobStatus`,
+  `SecondaryStatus`, `SecondaryStatusTransitions`, `CreationTime`, `LastModifiedTime`,
+  `TrainingStartTime`, `TrainingEndTime`, `TrainingTimeInSeconds`, `BillableTimeInSeconds`,
+  `ModelArtifacts`, `ResponseMetadata`, `EnableManagedSpotTraining` with the value false,
+  `ProfilingStatus` with the value `Disabled`, and `Environment` or `HyperParameters` as an empty mapping.
+  The names follow recorded descriptions of real jobs
+  (`tests/fixtures/sagemaker_training_tag_read_real.json`). A field the service adds later refuses until
+  it is added here. The nine names are also the tuple `fields` of the adapter's `status()`; a test fails
+  when the two differ.
+  Every other caller of `_original` keeps the default and continues only an `ACCEPTED` record: the TASK
+  save of the submitting worker (`save_admitted_task`, so that worker records nothing and ends held as
+  before; its refusal carries the mark described below),
+  `load_qualified_task`, `qualify_original_completion`, `claim_completion`, `qualify_completion`,
+  `restore_sft_store` and the reload reservation. The status read and the resume lookup (`_pending`)
+  keep their own `ACCEPTED` check and write nothing.
+  Never on these paths: a Create or Stop call, staging of inputs, a repeated request. `RESERVED` and
+  `REJECTED` records and records without a submission snapshot are refused before any job read. A job
+  that does not verify, is not visible yet, ended `Failed` or `Stopped`, or holds a setting outside the
+  recorded request is not recorded; the promotion raises as before. One attempt per promotion, no
+  polling. Which of these refusals end the run is described under the ends below.
+  Why: the create call is sent once. A lost answer, a failed outcome write or a worker that ended right
+  after the call left the record `CREATE_ATTEMPTED` or `AMBIGUOUS`; every `resume_prompt_run` then failed
+  at `checkpoint_promote` and the job's result was never used.
+  Tests: `tests/test_normal_unconfirmed_original_promotion.py`.
+  [Added 2026-11-27, the mark] `_original` runs its checks in `_original_refused(original, association,
+  admitted)`; the checks and their order are unchanged. `_original_refusal(original, association)` builds
+  the refusal, still an exact `ValueError("normal native-bound original TASK is unavailable")`. It sets
+  the private attribute `_amlas_original_outcome_missing` (`_OUTCOME_MISSING`) to the job's fixed name
+  only when the record is `CREATE_ATTEMPTED` or `AMBIGUOUS`, holds its submission snapshot and passes
+  every other check of the loader, so that a recorded outcome alone would load it. `RESERVED` and
+  `REJECTED` records, records without a snapshot and records that fail another check are not marked.
+  `_unconfirmed_original_job(error)` returns the name only for that exact marked error and `None` for a
+  subclass, an error raised from the refusal and a mark that is not a non-empty text. This follows
+  `record_changed` and `record_change` in `backends/adapters/failure_cause.py`. The mark grants nothing:
+  every caller of the loader gets the same refusal as before. One reader exists: the first worker's TASK
+  save in `tui/chat/tool_binding_backend.py` (`_save_first_sft_task`), which notes the job for the held
+  report of the same turn (see `tui/chat/AGENTS.md`). Why: that worker's report named another cause and no
+  job although the run is taken over once the job has completed. Tests:
+  `tests/test_normal_unconfirmed_original_report.py`.
+  [Added 2026-11-27, ends of a run with only its prepared checkpoint] The promotion keeps its two exact
+  `ValueError` refusals and their texts: `prepared original SFT is not freshly verified eligible` and,
+  for the closed check, the loader's refusal. `_ineligible_original` builds the first and marks it with a
+  `_PreparedOriginalEnd` under `_amlas_prepared_original_end` (`_ORIGINAL_END`) only on facts of the job
+  that no later read changes; the loader's refusal of the closed check carries no mark. A confirmed end: the restore
+  verification verified the job and its state is `Failed` or `Stopped`; the facts carry the verified
+  description and the recorded request. An end that is not confirmed, a description that does not
+  match: the job is not verified, and one more `describe_training_job` of the run's own job name returns
+  a job that is `Completed`, `Failed` or `Stopped`. The read goes through `_NativeIO`, so the run's row
+  and the selected catalog are rechecked before and after it. [Changed 2026-11-28] `_other_request`
+  answers True only on positive proof: the description holds every value the run recorded and gives at
+  least one of them another value. The recorded values are the job's ARN and every value of the nine
+  request fields, read in the adapter's own view (`_native_request_view`), all of them before the
+  answer. `_recorded_differs` raises `ValueError` where a recorded name or list entry is missing, where
+  a mapping or list that it reads holds a null or an empty text (`_no_value`), also under a name the run
+  did not record, and for a value of another type than the recorded one. It does not read names and
+  list entries that only the description holds, and it compares every other value for equality.
+  `_other_request` answers False for a description that holds a null or an empty text at its top
+  level, for a missing or empty ARN, for a missing request field and for any `ValueError`: such an
+  answer is incomplete or cannot be read, whatever else it holds, and a value that differs never hides
+  one that is missing. A name the run did not record is no proof by itself, because the service adds
+  names to a description that no request held: one more name inside a request field, one more
+  top-level name, an `Environment` or `HyperParameters` value and one more entry of a recorded list
+  leave the refusal without a mark. With such a name or entry present, a recorded value that differs
+  still marks it when the description is complete and readable and `_native_request_view` accepts it.
+  A null or an empty text where a value is read makes the description incomplete; a value of another
+  type than the recorded one makes it unreadable. The view refuses a number of input channels that
+  differs from the request's. For `EnableSageMakerMetricsTimeSeries` in `AlgorithmSpecification`,
+  `KmsKeyId` in `OutputDataConfig` and `RecordWrapperType` in an input channel it refuses a value
+  other than the service's default when the request does not hold that name. It refuses an
+  `AlgorithmSpecification`, an `OutputDataConfig` or an input channel that is no mapping. For a
+  recorded list of instance types it applies `_selected_instance_view`, which refuses a description
+  with no selected instance unless the description shows that the job never left its waiting phase,
+  one of the two selected fields alone, an instance type outside the list, a count that differs
+  from the recorded count and a malformed value. Each of these refusals leaves the refusal of the
+  promotion without a mark, also beside a recorded value that differs.
+  The runtime does not know the cause of a mismatch: another request under the same name, or a
+  recorded value that the service describes in another way than it was sent. For a `CREATE_ATTEMPTED`
+  or `AMBIGUOUS` record whose job verifies and whose description `_description_is_closed` refuses,
+  `_confirm_original` raises the loader's refusal without a mark, while the job runs and after it has
+  completed: every recorded value is equal there, so the description proves no other request, and the
+  journal is not read again. Not marked, so the resume fails as before and a later resume tries again:
+  a job that is not there; a description or tag read that fails or is throttled; an ended job that is
+  not verified and whose description is incomplete, cannot be read, is refused by
+  `_native_request_view` or differs only by names or list entries the run did not record; a verified
+  job of a record without its outcome whose description is not closed; a job that still runs; a job
+  whose tags alone differ or whose tag read gives no list (tags are a separate read and can change
+  after the job was created); a `Failed` or `Stopped` state when the first of the two verification
+  reads failed; a failed journal write; every refusal of the prepared checkpoint itself. Why: an
+  answer of the service with one empty or null value ended a run, and a later resume that met the
+  full description continued the same run beside the stored end report. An end report is stored
+  only on facts that no later read changes.
+  `_prepared_original_end(error)` returns the facts only for the exact marked `ValueError`. The app
+  reads them (`_prepared_original_sft_end`, see `src/amlas/AGENTS.md`) and retains one report.
+  `retain_normal_prompt_report(..., prepared_only=True)` publishes that report: `_report_row(loaded,
+  resumed, prepared_only)` requires a row in stage `sft` with the prepared pointer and without a TASK
+  pointer, a continuation or the report of a worker that took over, else it raises
+  `ValueError("normal end report requires a run with only its prepared checkpoint")`. The conditional
+  write of the publication is made on that same loaded row, so a TASK checkpoint that another worker
+  published first refuses the report. In `normal_run_checkpoint.py` three lines before the loader were
+  replaced in place (the raise of the promotion, the signature of `retain_normal_prompt_report` and its
+  row load); all other new code stands after the loader, and no recheck line or log call moved. Why:
+  such a run had no report, and every resume failed at `checkpoint_promote` without end. Tests:
+  `tests/test_normal_unconfirmed_original_report.py`.
 - `SessionSftStore.bind_durable` binds one empty original store under its lock using
   constructor-equivalent typed scope checks and a canonical UUID correlation. Prior
   bindings/callback or any records/keys/source refs/history refuse; all graph object
@@ -623,7 +814,7 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
 
 - [Added 2026-11-10, preference lists] `sft_state.py` pins three ordered `ResourceConfig.InstancePreferences` lists, each one instance with 100 GiB: `TRAIN_INSTANCE_PREFERENCES` (full and fit training) is ml.g6e.16xlarge, 12xlarge, 8xlarge, 4xlarge; `RELOAD_INSTANCE_PREFERENCES` (new reload contract `reload_instance_preferences_v1`) is ml.g6e.12xlarge alone, sent as a one-entry list; `GENERATION_INSTANCE_PREFERENCES` (base and tuned generation, `generation_state.fixed_generation_request`) is ml.g6e.16xlarge, 4xlarge, 8xlarge (reload and generation lists changed later on 2026-11-10 and again on 2026-11-11, see the next two paragraphs). ml.g6e.2xlarge is in no list (64 GiB host memory) and generation omits 12xlarge (four GPUs change the generation server's device layout). `fixed_resource_config` accepts only these three tuples, so a list with other members or another order refuses; `validate_submission_snapshot` accepts a training snapshot that equals the preference request or the earlier fixed 12xlarge request (`fixed_sft_request(historical=True)`), nothing else, and a reload snapshot must equal the request its recorded contract reconstructs. Historical requests stay exact: reload schemas 1 to 3 keep the 12xlarge request and `reload_single_gpu_v1` the 4xlarge one. Needs botocore 1.43.90 or later (lock 1.43.127). Why: the account allows one training job per ml.g6e type; fixed-type requests got no capacity 4 of 4 times on 2026-11-10, while preference lists got capacity in 61 s to 37 min in the recorded trial jobs (SageMaker selected 16xlarge for training and reload, 4xlarge for a generation). The trainer and reload use cuda:0 only, so the recipe does not depend on the selected type. The second paragraph below describes the earlier fixed reload contract, which existing records keep.
 - [Added 2026-11-10, quota rule and list split] SageMaker refuses a create when ANY requested type is at the account limit of one training job per ml.g6e type, and its message names that type (CloudTrail CreateTrainingJob in a test account, us-west-2, 2026-11-10: a list of 12xlarge, 16xlarge and 2xlarge was refused naming 2xlarge while 12xlarge and 16xlarge were free, and the same request was accepted 2 s after the fixed 2xlarge job stopped). A fixed-type job holds its type from the create on, also while it is Pending. A list job that has not selected a type holds nothing: a fixed-type create and a list create were accepted while such a job waited. Not measured: a create that lists a type which a list job has already selected; the lists and the test stand-in (`tests/test_capacity_preference_lists.py`, `Account`) take the selected type as held. What follows for the lists: the fine-tune runs alone and keeps four types. A rejected fine-tune or reload is never submitted again (unchanged), and the agent may submit the reload and a generation in either order in one message, so the reload list and the generation list share no type (16xlarge, 12xlarge and 4xlarge, 8xlarge when this paragraph was written; 12xlarge and 16xlarge, 4xlarge, 8xlarge since 2026-11-11, next paragraph). Base and tuned generation share a list, so the second is refused while the first holds its type and is submitted again after it ends. Operating rule: until a run's fine-tune is created, no other training job of the account may hold ml.g6e.16xlarge, 12xlarge, 8xlarge or 4xlarge, and until its reload is created none may hold 12xlarge (16xlarge or 12xlarge before 2026-11-11); a fixed-type job on one of them rejects that create for good. The four-type reload list and the three-type generation list of the first port are refused now.
-- [Added 2026-11-11, reload and generation lists changed] `RELOAD_INSTANCE_PREFERENCES` is ml.g6e.12xlarge alone and `GENERATION_INSTANCE_PREFERENCES` is ml.g6e.16xlarge, 4xlarge, 8xlarge in this order; `TRAIN_INSTANCE_PREFERENCES` is unchanged. Why: in the full run the stages after the fine-tune have no wake path and must finish inside one 8-hour session, and the two generation jobs run one after the other, so generation was the capacity bottleneck with the list 4xlarge, 8xlarge. Measured in this account since 2026-10-01: list jobs that received a machine selected 12xlarge 6 times and 16xlarge 4 times; 4xlarge was delivered 5 times after waits of 69 to 14,985 s and missed in three 20-minute checks; 8xlarge has never been delivered. The rules of the paragraph above are unchanged: one training job per ml.g6e type, a create is refused when ANY listed type is at that limit, a refused fine-tune or reload is never submitted again, a refused generation is submitted again after the job that holds the type ends, the reload and the base generation may arrive in one message in either order, and generation lists no 12xlarge (four GPUs change the generation server's device layout). The two lists still share no type and together hold the four training types. In every interleaving of reload and base generation followed by the tuned generation the only refused create is the tuned generation while the base generation holds its type, and it is submitted again (`tests/test_capacity_preference_lists.py::test_every_interleaving_of_reload_and_base_then_tuned_is_created_or_submitted_again`, 24 cases). Shape of the one-type reload: still `ResourceConfig.InstancePreferences`, with one entry, built by the unchanged `fixed_resource_config`; the contract name `reload_instance_preferences_v1` is unchanged. The service model of the locked SDK (botocore 1.43.127, `InstancePreferenceList` min 1, max 5) and the API reference (read 2026-11-11) allow one entry, and the list shape keeps `SelectedInstanceType` and `SelectedInstanceCount` in the reload's status and artifacts through the one readback path. The historical fixed-type shape would equal the contract-free 12xlarge reload request of record schemas 1 to 3 and name no selected instance. Not yet on record: a real create with a one-entry list; the account's 14 list jobs since 2026-10-01 carried 2 to 5 types. Send this exact ResourceConfig in a capacity check before a real run, because a refused reload create is not submitted again. Operating rule now: until a run's reload is created no other training job of the account may hold ml.g6e.12xlarge. Records: a `reload_instance_preferences_v1` record or a generation original written with the lists of 2026-11-10 (16xlarge, 12xlarge; 4xlarge, 8xlarge) no longer equals the request its contract reconstructs and does not restore; the same held for the first port's lists after the list split of 2026-11-10. No schema, contract name or readback rule changed.
+- [Added 2026-11-11, reload and generation lists changed] `RELOAD_INSTANCE_PREFERENCES` is ml.g6e.12xlarge alone and `GENERATION_INSTANCE_PREFERENCES` is ml.g6e.16xlarge, 4xlarge, 8xlarge in this order; `TRAIN_INSTANCE_PREFERENCES` is unchanged. Why: in the full run the stages after the fine-tune have no wake path of their own. A worker that took over the run must finish them inside its one 8-hour session: once it has recorded the start of its continuation, nothing continues the run after it. A first worker that is still at work on them when its session ends can be followed by a worker that takes the run over through the run's own wake record (README, `A full run can outlast one worker session`; shown by tests without a deployed runtime). The two generation jobs run one after the other, so generation was the capacity bottleneck with the list 4xlarge, 8xlarge. Measured in this account since 2026-10-01: list jobs that received a machine selected 12xlarge 6 times and 16xlarge 4 times; 4xlarge was delivered 5 times after waits of 69 to 14,985 s and missed in three 20-minute checks; 8xlarge has never been delivered. The rules of the paragraph above are unchanged: one training job per ml.g6e type, a create is refused when ANY listed type is at that limit, a refused fine-tune or reload is never submitted again, a refused generation is submitted again after the job that holds the type ends, the reload and the base generation may arrive in one message in either order, and generation lists no 12xlarge (four GPUs change the generation server's device layout). The two lists still share no type and together hold the four training types. In every interleaving of reload and base generation followed by the tuned generation the only refused create is the tuned generation while the base generation holds its type, and it is submitted again (`tests/test_capacity_preference_lists.py::test_every_interleaving_of_reload_and_base_then_tuned_is_created_or_submitted_again`, 24 cases). Shape of the one-type reload: still `ResourceConfig.InstancePreferences`, with one entry, built by the unchanged `fixed_resource_config`; the contract name `reload_instance_preferences_v1` is unchanged. The service model of the locked SDK (botocore 1.43.127, `InstancePreferenceList` min 1, max 5) and the API reference (read 2026-11-11) allow one entry, and the list shape keeps `SelectedInstanceType` and `SelectedInstanceCount` in the reload's status and artifacts through the one readback path. The historical fixed-type shape would equal the contract-free 12xlarge reload request of record schemas 1 to 3 and name no selected instance. Not yet on record: a real create with a one-entry list; the account's 14 list jobs since 2026-10-01 carried 2 to 5 types. Send this exact ResourceConfig in a capacity check before a real run, because a refused reload create is not submitted again. Operating rule now: until a run's reload is created no other training job of the account may hold ml.g6e.12xlarge. Records: a `reload_instance_preferences_v1` record or a generation original written with the lists of 2026-11-10 (16xlarge, 12xlarge; 4xlarge, 8xlarge) no longer equals the request its contract reconstructs and does not restore; the same held for the first port's lists after the list split of 2026-11-10. No schema, contract name or readback rule changed.
 - [Added 2026-11-10, pending time] The fixed training, reload and generation requests carry no `StoppingCondition.MaxPendingTimeInSeconds`, and that is deliberate. The API does not need the field with `InstancePreferences`: the installed service model (botocore 1.43.127) and the API reference list it as not required, 1,800 to 2,419,200 seconds, with no stated default, and a list request without it was accepted on 2026-11-10 (it waited 1,052 s Pending and then selected ml.g6e.12xlarge). With a list the field bounds the total time SageMaker spends on the whole list. The default is not documented. Measured once in this account: a fixed-type ml.g6e.12xlarge training job without the field stayed Pending from 2026-10-20 to 2026-10-22 (48 hours), and SageMaker then stopped it with the transition message "Training job pending time exceeds max pending time for capacity. Specify max pending time parameter in CreateTrainingJob request to set or increase this value". That is six times the longest wait that ended in a start (28,840 s) and twice the fine-tune's `MaxRuntimeInSeconds` of 86400. Not measured: the default for a list request (the two list requests without the field ended after 1,052 s and 1,211 s). The recorded trial list jobs sent 432000 and waited at most 2,219 s. Adding the field changes the pinned request bytes (`StoppingCondition` is compared exactly in the native readback and is part of the stored submission snapshot), so it is added only when a wait longer than the default is wanted or when a list request is seen to stop sooner; a job stopped for pending time reads STOPPED and is reported like any other ended original.
 - New ordinary reloads pin private `reload_single_gpu_v1` in schema4 before
   reservation/digest/Create: one ml.g6e.4xlarge with100GiB. The selector is reload-only

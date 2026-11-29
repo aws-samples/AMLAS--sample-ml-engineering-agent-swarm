@@ -132,9 +132,10 @@ Normal delivery uses the exact current-route/table qualifier for the post-invoke
 drain and final exposure gate. Post-response drift closes the outcome without
 claiming delivery success or retrying an already attempted invocation.
 
-Mode-1 readiness stream handling selects only TASK descriptor or exact original
-journal revision/digest transitions from bounded NEW_AND_OLD_IMAGES DATA. Journal
-private_record stays opaque. Every current-row read and delivery gate freshly
+Mode-1 readiness stream handling selects only TASK descriptor transitions from
+bounded NEW_AND_OLD_IMAGES DATA. Journal images are verified and never selected
+(see the section on journal records below). Journal private_record stays opaque.
+Every current-row read and delivery gate freshly
 verifies the selected active table/PK/incarnation, enabled NEW_AND_OLD_IMAGES and
 exact native LatestStreamArn against eventSourceARN. Current producer, normal route
 and immutable terminal hint must retain exact linkage and bytes; readiness delivery
@@ -155,8 +156,8 @@ fixed depth bound is accepted; private binary content is never decoded or logged
 A TASK transition selects the exact descriptor and canonical immutable original
 linkage, allowing only unrelated history/continuation/claim/report bookkeeping to
 advance before delivery. The freshly qualified complete current producer row is
-then pinned around every later I/O and delivery check. Journal revision matching
-remains exact; a newer journal revision is held for its corresponding event.
+then pinned around every later I/O and delivery check. No journal record is
+selected (see the section on journal records below).
 
 Report pointers are bookkeeping of that linkage (added 2026-11-07): `_normal_stream_linkage` leaves out
 `report_checkpoint_ref` (the original worker's report) and `resumed_report_checkpoint_ref` (a replacement's final
@@ -205,3 +206,40 @@ chance; it reaches the session after the first call, and the runtime answers it 
 state. The readiness stream path does not wait. This narrows the race for the event pair only: a
 readiness retry that lands in the binding window, or a first call delayed past 40 s, can still meet a
 second first call. Tests: `tests/test_callback_real_event_shapes.py`.
+
+## Journal records are verified and never selected (added 2026-11-27)
+
+A stream record of a job's journal row is never selected, whatever its revision, its state, its job or the state
+of the run. `_normal_readiness_candidate` verifies the new image and, for a MODIFY record, the old image with
+`_stream_journal`, as before, and returns no candidate. A malformed journal image still fails the invocation,
+before client setup or any read. That record is sent again until the stream drops it and holds the later records
+of its shard meanwhile, which can include a run's TASK record. The product's journal writer writes exactly the
+eight attributes and the value forms that are verified.
+
+A call whose records are all unselected answers `ignored` before client setup: no qualification, no table read
+and no runtime call. In a batch a journal record adds no read and does not stop the other records. A batch with
+the run's TASK record behaves like the TASK record alone.
+
+A run is woken by its own TASK record, which is retried, and by the terminal event of the fine-tune job, which is
+not retried. The TASK record still fails until the terminal hint exists and while the route is missing. Only
+`continuing` or `completed` acknowledges it.
+
+Before this, every change of a journal row's revision or operation digest was selected. Its delivery required an
+exact match with the current row, a wake route row for the job and the terminal hint. Two kinds of record could
+never be delivered. A record whose row had moved to a later revision could not match again: every journal
+transition is one conditional update from a revision to the next, and nothing lowers a revision. A record of a job
+without a wake route row could not find one: a route is written before the fine-tune job's first journal write and
+for no other job, so a reload job has none. Both failed every delivery until the stream dropped them, and they
+held the later records of their shard, which could include the run's TASK record.
+
+Ending only those two kinds would make the last journal record of the fine-tune job a second wake. It would wait
+for the terminal hint like the TASK record and then ask the runtime to resume beside it at every retry, also while
+the first worker is still active. That is one more first call in the window of the section "Second delivery of one
+state change waits". The last record of a create that was refused, or that stayed unclear with no job, would still
+fail every delivery, because no terminal hint comes for a job that does not exist.
+
+`_deliver_normal_readiness` keeps its checks for a journal candidate (the exact comparison with the current
+journal row and the session correlation with the run row). No stream record reaches them. A design that lets a
+journal record wake a run changes the selection, in one place, and has to answer the two paragraphs above.
+
+Changes to this file need a new stream function version. Tests: `tests/test_normal_wake_stream_journal.py`.

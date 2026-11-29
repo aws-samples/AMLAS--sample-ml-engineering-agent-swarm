@@ -354,7 +354,7 @@ class NormalRunContext:
         self._check()
         with _native(self) as (client, table_id, qualify, _sts):
             _item, record = _load(self, client, table_id, qualify)
-            original, binding = _original(self, record, table_id)
+            original, binding = _original(self, record, table_id, unconfirmed=True)
             if "prepared_checkpoint_ref" not in record:
                 raise ValueError("owned normal prepared checkpoint unavailable")
             prepared_ref = _prepared_ref(self, record)
@@ -433,8 +433,8 @@ class NormalRunContext:
                     JobState.RUNNING,
                     JobState.SUCCEEDED,
                 ):
-                    raise ValueError("prepared original SFT is not freshly verified eligible")
-                current()
+                    raise _ineligible_original(original, handle, status, sm, current)
+                _confirm_original(self, table_id, binding, original, status.raw, current)
                 self.save_admitted_task(
                     task["sdk_snapshot"],
                     task["pending_tool_use_id"],
@@ -1314,7 +1314,7 @@ def _verified_report(context, binding, record, qualify, pointer="report_checkpoi
     return value
 
 
-def retain_normal_prompt_report(run_id, session_hash, report, *, resumed=False):
+def retain_normal_prompt_report(run_id, session_hash, report, *, resumed=False, prepared_only=False):
     """Append one report pointer under existing native ownership; no new claim.
 
     The original worker's report is the single-assignment `report_checkpoint_ref`. A replacement
@@ -1332,7 +1332,7 @@ def retain_normal_prompt_report(run_id, session_hash, report, *, resumed=False):
         return False
     raw = _report_bytes(context, report)
     with _native(context) as (client, table_id, qualify, _sts):
-        item, record = _load(context, client, table_id, qualify)
+        item, record = _report_row(_load(context, client, table_id, qualify), resumed, prepared_only)
         if resumed and not _replacement_started(record):
             raise ValueError("normal resumed report requires a started replacement invocation")
         binding = _report_binding(context, record, table_id)
@@ -2164,6 +2164,11 @@ def _pending(context, client, record, table_id, qualify, policy, resume):
 
     current = _record_recheck(current_check)
     current()
+    if not resume and _RESUMED_REPORT_FIELD in record:
+        # Ended first: the stored final report of the worker that took over proves the end through the checks of
+        # the passive report read. No restore validation and no job read run here, and the answer states no job
+        # status.
+        return _status_after_fine_tune(context, client, record, table_id, qualify, binding, original)
     session = boto3.Session(region_name=context.catalog.region)
     options = Config(connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 1})
     sm = session.client("sagemaker", region_name=context.catalog.region, config=options)
@@ -2182,7 +2187,12 @@ def _pending(context, client, record, table_id, qualify, policy, resume):
             or status.state is not JobState.RUNNING
             or status.raw.get("TrainingJobStatus") not in ("InProgress", "Stopping")
         ):
-            raise ValueError("normal run original SFT is not freshly verified pending")
+            if resume or handle.extra.get("restoration_status") != "verified":
+                raise ValueError("normal run original SFT is not freshly verified pending")
+            # The resume read never comes here. Only a verified job that ended is answered from the records.
+            return _status_after_fine_tune(
+                context, client, record, table_id, qualify, binding, original, status
+            )
         return {
             "schema_version": 1,
             "logical_run_id": context.run_id,
@@ -2193,7 +2203,7 @@ def _pending(context, client, record, table_id, qualify, policy, resume):
             "pending": True,
             "lifecycle_verified": False,
             "quality_success": False,
-        }
+        }, None
     finally:
         for client in (sm, s3):
             close = getattr(client, "close", None)
@@ -2201,12 +2211,15 @@ def _pending(context, client, record, table_id, qualify, policy, resume):
                 close()
 
 
-# The three keys that the status of a run that ended before fine-tuning adds to the unchanged enrolled answer.
+# The three keys that the status of a run that has ended adds: to the unchanged enrolled answer of a run that ended
+# before fine-tuning, and to the answer after fine-tuning when the run's final report is stored and verified.
 ENDED_STATUS_KEYS = ("run_state", "ended_action", "message")
 # What that status says, by the closed class of the retained report's action.
 _ENDED_TEXT = {
     "input_admission_held": "This run has ended. Model input was held at the admission boundary.",
     "guardrail_intervened": "This run has ended. A guardrail intervened.",
+    # The action of the reports that the runtime writes itself; neither is a final response of the agent.
+    "original_sft_ended": "This run has ended.",
     "response_received": "This run has ended with a final response.",
 }
 _ENDED_NEXT = (
@@ -2232,13 +2245,93 @@ def _ended_before_sft(context, client, item, record, table_id, qualify):
         raise ValueError("normal run record changed during the ended read")
     # The same closing qualification as the passive report read.
     qualify()
+    return _ended_keys(report)
+
+
+def _ended_keys(report):
+    """DATA only: the three ended keys for one verified final report, by the closed class of its action."""
     action = report["response"]["action"]
-    reason = action if action in ("input_admission_held", "guardrail_intervened") else "response_received"
+    reason = action if action in _ENDED_TEXT else "response_received"
     return dict(zip(ENDED_STATUS_KEYS, ("ended", reason, _ENDED_TEXT[reason] + _ENDED_NEXT), strict=True))
 
 
+def _training_end_time(description):
+    """The job's end time in UTC to the second, as text, or None when the description holds no usable one."""
+    from datetime import UTC, datetime
+
+    value = description.get("TrainingEndTime")
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(UTC).replace(tzinfo=None, microsecond=0).isoformat() + "Z"
+
+
+def _status_after_fine_tune(context, client, record, table_id, qualify, binding, original, job=None):
+    """DATA only: what the passive status answers for a row in stage `sft` once its fine-tuning job has ended.
+
+    Returns the progress object and the three ended keys or None. The caller has checked the association and the
+    accepted journal record of the job. `job` is the verified observation that followed the full restore
+    validation, or None for a row that holds the report pointer of the worker that took over. That pointer is
+    single assignment and is admitted only with a recorded start of the one take-over, so its verified report is
+    the run's final report: the answer is built from the row and that report alone, before any restore validation
+    and with no job read, and it states no job status. With `job`, the answer states the job's final status and
+    its end time, and names what the row shows after the job: nothing, a take-over that is recorded and has no
+    recorded start, or one whose start is recorded. A recorded start proves the start, not that work goes on. A
+    continuation of schema version 1 names no state and is refused. `report` names the pointer that holds a
+    verified report (`original` or `resumed`), never who wrote it. A report on the original pointer shows an end
+    only when the verified job ended Failed or Stopped, the row holds no continuation and the report is the one
+    the runtime itself writes for such a job; a first worker's pause report there is no completion proof. That
+    end adds the three ended keys and leaves the state as the row shows it. Every
+    answer verifies the report it names with the checks of the passive report read, reads the row again and
+    requires it unchanged; the caller then qualifies once more, as after every answer of this stage. Nothing is
+    written, and no stage, pointer or other record field changes.
+    """
+    from ..backends.types import JobState
+
+    progress = {
+        "schema_version": 2,
+        "logical_run_id": context.run_id,
+        "stage": "sft",
+        "native_job_arn": original.native_job_arn,
+    }
+    ended = None
+    if job is None:
+        report = _verified_report(context, binding, record, qualify, _RESUMED_REPORT_FIELD)
+        state, stored, ended = "final_report_stored", "resumed", _ended_keys(report)
+    else:
+        native = job.raw.get("TrainingJobStatus")
+        terminal = {"Completed": JobState.SUCCEEDED, "Failed": JobState.FAILED, "Stopped": JobState.STOPPED}
+        if terminal.get(native) is not job.state:
+            raise ValueError("normal run original SFT is not freshly verified pending")
+        continuation = record.get("continuation")
+        if continuation is None:
+            state = "job_ended"
+        elif continuation.get("schema_version") in (2, 3) and continuation.get("invocation_state") in (
+            "ready",
+            "invoking",
+        ):
+            state = "continuation_" + continuation["invocation_state"]
+        else:
+            raise ValueError("normal run continuation names no state")
+        stored = "none"
+        if "report_checkpoint_ref" in record:
+            report = _verified_report(context, binding, record, qualify)
+            stored = "original"
+            if (
+                native in ("Failed", "Stopped")
+                and continuation is None
+                and report["response"]["action"] == "original_sft_ended"
+            ):
+                ended = _ended_keys(report)
+        progress.update(status=native, pending=False, training_end_time=_training_end_time(job.raw))
+    # The stored bytes are compared, as the passive report read compares its item: both records are canonical.
+    if _canonical(_load(context, client, table_id, qualify)[1]) != _canonical(record):
+        raise ValueError("normal run record changed during the ended read")
+    progress.update(state=state, report=stored, lifecycle_verified=False, quality_success=False)
+    return progress, ended
+
+
 def read_normal_run_status(run_id: str, session_hash: str, policy=None, resume: bool = False) -> dict:
-    """Read owned enrollment, its verified end before SFT, or verified pending SFT.
+    """Read owned enrollment, its verified end before SFT, verified pending SFT, or what the records show after it.
 
     Never dispatch continuation.
     """
@@ -2257,7 +2350,7 @@ def read_normal_run_status(run_id: str, session_hash: str, policy=None, resume: 
         with _native(context) as (client, table_id, qualify, _sts):
             item, record = _load(context, client, table_id, qualify)
             if record["stage"] == "sft":
-                progress = _pending(context, client, record, table_id, qualify, policy, resume)
+                progress, ended = _pending(context, client, record, table_id, qualify, policy, resume)
                 qualify()
                 return {
                     "event": "prompt_run_status",
@@ -2265,6 +2358,7 @@ def read_normal_run_status(run_id: str, session_hash: str, policy=None, resume: 
                     "run_id": run_id,
                     "found": True,
                     "progress": progress,
+                    **({} if ended is None else ended),
                 }
             ended = _ended_before_sft(context, client, item, record, table_id, qualify)
         if resume and ended is None:
@@ -2576,7 +2670,7 @@ def _prepared_task_wire_version(context, binding, record, qualify) -> int:
     return task["schema_version"]
 
 
-def _original(context, record, table_id, name=None):
+def _original(context, record, table_id, name=None, *, unconfirmed=False):
     if record["stage"] != "sft" or type(record.get("sft")) is not dict:
         raise ValueError("normal original SFT association missing")
     association = record["sft"]
@@ -2596,8 +2690,16 @@ def _original(context, record, table_id, name=None):
     if name is not None and name != association.get("native_job_name"):
         raise ValueError("normal original native job changed")
     original = journal.load_original(binding, association["native_job_name"])
-    if (
-        original.disposition != "ACCEPTED"
+    admitted = ("ACCEPTED", *(_UNCONFIRMED_ORIGINAL if unconfirmed else ()))
+    if _original_refused(original, association, admitted):
+        raise _original_refusal(original, association)
+    return original, binding
+
+
+def _original_refused(original, association, admitted):
+    """Whether the loader refuses a journal record: its state is not one of `admitted`, or another check fails."""
+    return (
+        original.disposition not in admitted
         or original.intent.operation != "train"
         or original.submission_snapshot is None
         or original.intent.catalog != _selected_sft_catalog()
@@ -2607,9 +2709,315 @@ def _original(context, record, table_id, name=None):
         or (association.get("native_job_name"), association.get("native_job_arn"))
         != _native_identity(original.intent)
         or original.intent.causal_parent_ref is None
+    )
+
+
+# The private mark on the loader's refusal of a record whose create was sent and whose outcome was never recorded.
+_OUTCOME_MISSING = "_amlas_original_outcome_missing"
+
+
+def _original_refusal(original, association):
+    """The loader's refusal: an exact ValueError with its one text, marked when only the outcome is missing.
+
+    The mark is the job's fixed name. It is set when the record is CREATE_ATTEMPTED or AMBIGUOUS, holds its
+    submission snapshot and passes every other check of the loader, so that a recorded outcome alone would load
+    it. A reserved or rejected record, a record without its snapshot and a record that fails another check carry
+    no mark. The mark grants nothing: the refusal stays the refusal, and every handler that matches the exact
+    class and the text works as before. `_unconfirmed_original_job` reads it.
+    """
+    refusal = ValueError("normal native-bound original TASK is unavailable")
+    try:
+        missing = original.disposition in _UNCONFIRMED_ORIGINAL and not _original_refused(
+            original, association, _UNCONFIRMED_ORIGINAL
+        )
+    except Exception:
+        missing = False
+    if missing:
+        setattr(refusal, _OUTCOME_MISSING, original.native_job_name)
+    return refusal
+
+
+def _unconfirmed_original_job(error):
+    """The job name of a loader refusal that only a missing submission outcome caused, or None.
+
+    None for anything but the exact error `_original_refusal` marked: a subclass, another error raised from it,
+    or a value that is not a non-empty text.
+    """
+    if type(error) is not ValueError:
+        return None
+    name = getattr(error, _OUTCOME_MISSING, None)
+    return name if type(name) is str and name else None
+
+
+# Journal states of a submission whose create call was sent and whose outcome was never recorded.
+_UNCONFIRMED_ORIGINAL = ("CREATE_ATTEMPTED", "AMBIGUOUS")
+# The fields of the fixed fine-tuning request that a job description repeats (its tags are read apart).
+_SFT_REQUEST_FIELDS = frozenset(
+    {
+        "TrainingJobName",
+        "RoleArn",
+        "AlgorithmSpecification",
+        "InputDataConfig",
+        "ResourceConfig",
+        "StoppingCondition",
+        "EnableNetworkIsolation",
+        "EnableInterContainerTrafficEncryption",
+        "OutputDataConfig",
+    }
+)
+# What the service itself writes into a description: the job's identity, state, times and output location.
+_SFT_STATE_FIELDS = frozenset(
+    {
+        "TrainingJobArn",
+        "TrainingJobStatus",
+        "SecondaryStatus",
+        "SecondaryStatusTransitions",
+        "CreationTime",
+        "LastModifiedTime",
+        "TrainingStartTime",
+        "TrainingEndTime",
+        "TrainingTimeInSeconds",
+        "BillableTimeInSeconds",
+        "ModelArtifacts",
+        "ResponseMetadata",
+    }
+)
+# Options the fixed request never sets, as the service describes them when they are off.
+_SFT_UNSET_OPTIONS = {"EnableManagedSpotTraining": False, "ProfilingStatus": "Disabled"}
+
+
+def _description_is_closed(description, request):
+    """Whether a described fine-tuning job carries no setting outside the recorded request.
+
+    The restore verification compares the nine request fields, the tags and the absence of environment and
+    hyperparameter values. It does not look at options the request never sets. For a submission whose
+    outcome was never recorded nothing else rules such options out, so the description may hold only: the
+    nine request fields (the recorded request must hold exactly these and its tags), the fields the service
+    writes itself, the two unset options at their off value, and an empty environment or hyperparameter
+    mapping. Any other top-level field, or another value of an unset option, is a setting this run did not
+    send.
+    """
+    if (
+        type(description) is not dict
+        or type(request) is not dict
+        or set(request) != _SFT_REQUEST_FIELDS | {"Tags"}
+        or not _SFT_REQUEST_FIELDS <= set(description)
     ):
-        raise ValueError("normal native-bound original TASK is unavailable")
-    return original, binding
+        return False
+    for key, value in description.items():
+        if key in _SFT_REQUEST_FIELDS or key in _SFT_STATE_FIELDS:
+            continue
+        if key in _SFT_UNSET_OPTIONS:
+            unset = _SFT_UNSET_OPTIONS[key]
+            if type(value) is type(unset) and value == unset:
+                continue
+        elif key in ("Environment", "HyperParameters") and type(value) is dict and not value:
+            continue
+        return False
+    return True
+
+
+def _confirm_original(context, table_id, binding, original, description, current):
+    """Recheck the caller's record; then record ACCEPTED for a verified job whose outcome was never recorded.
+
+    Only the promotion of a prepared checkpoint calls this, after its restore verification found the job under
+    the record's fixed name verified and running or completed; `description` is the description that
+    verification read. For an ACCEPTED record this is the caller's recheck and nothing else. For a record that
+    is CREATE_ATTEMPTED or AMBIGUOUS with its submission snapshot, the description must also be closed
+    (`_description_is_closed`); then the journal's own conditional transition writes ACCEPTED on the exact
+    stored record. A description that is not closed is the loader's refusal and no end of the run: the job
+    verified, so every value the run recorded is equal, and a name the run did not record proves no other
+    request. A write that fails is settled by one read: the same submission now ACCEPTED (a peer wrote it,
+    or the answer to an applied write was lost) continues; anything else is the loader's refusal. Nothing
+    is created, stopped, staged or sent again, and a job that does not verify is never recorded.
+    """
+    current()
+    if original.disposition == "ACCEPTED":
+        return
+    from .campaign_state import CampaignStateError
+
+    refusal = "normal native-bound original TASK is unavailable"
+    if not _description_is_closed(description, json.loads(original.submission_snapshot.request_json)):
+        raise ValueError(refusal)
+    journal = _Journal(context, table_id)
+    try:
+        journal.record_submission_outcome(
+            binding, original, disposition="ACCEPTED", native_job_arn=original.native_job_arn
+        )
+    except CampaignStateError as error:
+        try:
+            settled = journal.load_original(binding, original.native_job_name)
+        except CampaignStateError:
+            settled = None
+        same = settled is not None and settled.disposition == "ACCEPTED"
+        if not same or (settled.operation_digest, settled.submission_snapshot) != (
+            original.operation_digest,
+            original.submission_snapshot,
+        ):
+            raise ValueError(refusal) from error
+    current()
+
+
+# The private mark on a refusal of the promotion that is an end of the run: closed facts of the job's end.
+_ORIGINAL_END = "_amlas_prepared_original_end"
+
+
+class _PreparedOriginalEnd:
+    """Facts of a fine-tuning job that ends a run which has only its prepared checkpoint; no authority.
+
+    `confirmed` is True for the run's own verified job that ended Failed or Stopped; `description` is then the
+    description that verification read and `request` the recorded request. It is False for a job under the
+    run's fixed name that has ended and whose description holds every value the run recorded and gives one
+    of them another value; the cause of the mismatch is not known, and nothing of that job is kept then.
+    """
+
+    __slots__ = ("confirmed", "description", "job_name", "native_status", "recipe_id", "request")
+
+    def __init__(self, job_name, native_status, recipe_id, *, confirmed, description=None, request=None):
+        self.job_name, self.native_status, self.recipe_id = job_name, native_status, recipe_id
+        self.confirmed, self.description, self.request = confirmed, description, request
+
+
+def _prepared_original_end(error):
+    """The end facts of a promotion refusal that `_ineligible_original` marked, or None.
+
+    None for anything but the exact marked error: a subclass, another error raised from it, another mark.
+    """
+    if type(error) is not ValueError:
+        return None
+    end = getattr(error, _ORIGINAL_END, None)
+    return end if type(end) is _PreparedOriginalEnd else None
+
+
+def _ineligible_original(original, handle, status, client, current):
+    """The promotion's refusal of a job that is not verified as running or completed.
+
+    It stays an exact ValueError with its one text. It is marked as an end of the run in two cases, both facts
+    of the job that no later read changes: the verified job ended Failed or Stopped; or the job under the
+    run's fixed name has ended and one more guarded description of it holds every value the run recorded
+    and gives one of them another value (`_other_request`). A job that is not there, a read that fails, a
+    description that lacks a recorded value, holds a null or an empty text, cannot be read or is refused by
+    the adapter's view, a description that differs only by a name the run did not record, a job that still
+    runs and a job whose tags alone differ carry no mark: the promotion fails as before and a later resume
+    tries again.
+    """
+    refusal = ValueError("prepared original SFT is not freshly verified eligible")
+    try:
+        end = _ineligible_end(original, handle, status, client, current)
+    except Exception:
+        end = None
+    if end is not None:
+        setattr(refusal, _ORIGINAL_END, end)
+    return refusal
+
+
+def _ineligible_end(original, handle, status, client, current):
+    from ..backends.types import JobState
+
+    name, recipe = original.native_job_name, original.intent.recipe_id
+    ended = {JobState.FAILED: "Failed", JobState.STOPPED: "Stopped"}.get(status.state)
+    if handle.extra.get("restoration_status") == "verified" and ended is not None:
+        if type(status.raw) is not dict or status.raw.get("TrainingJobStatus") != ended:
+            return None
+        return _PreparedOriginalEnd(
+            name, ended, recipe, confirmed=True, description=status.raw, request=handle.extra.get("request")
+        )
+    request = json.loads(original.submission_snapshot.request_json)
+    describe = _NativeIO(client, current, {"describe_training_job"}).describe_training_job
+    description = describe(TrainingJobName=name)
+    native = description.get("TrainingJobStatus") if type(description) is dict else None
+    if native not in ("Completed", "Failed", "Stopped"):
+        return None
+    if not _other_request(description, request, original.native_job_arn):
+        return None
+    return _PreparedOriginalEnd(name, native, recipe, confirmed=False)
+
+
+def _other_request(description, request, arn):
+    """Whether a job description holds every value the run recorded and gives one of them another value.
+
+    The run recorded the job's ARN and the nine request fields. They are read from the description in the
+    adapter's own view, all of them before the answer is given, and the answer is True only when the
+    description holds each recorded value and at least one of them is unequal (`_recorded_differs`). A
+    description that holds a null or an empty text at its top level, that lacks a recorded value, that
+    gives one in another form than the recorded one, or that the view refuses is incomplete or cannot be
+    read: the answer is False, whatever else the description holds, and the run stays open for a later
+    resume. A name or a list entry that only the description holds is no difference: the service adds
+    names that no request held, so one more name inside a request field, one more top-level name and an
+    `Environment` or `HyperParameters` value show nothing about the request. The tags are not read here:
+    they are a separate read and can change after the job was created.
+    """
+    from ..backends.adapters.qwen_sft import _native_request_view
+
+    if (
+        any(_no_value(value) for value in description.values())
+        or not description.get("TrainingJobArn")
+        or any(description.get(name) is None for name in _SFT_REQUEST_FIELDS)
+    ):
+        return False
+    try:
+        view = _native_request_view(description, request)
+        differs = [_recorded_differs(description["TrainingJobArn"], arn)]
+        differs += [_recorded_differs(view[name], request[name]) for name in sorted(_SFT_REQUEST_FIELDS)]
+    except ValueError:
+        return False
+    return any(differs)
+
+
+def _no_value(described):
+    """Whether a described value is a null or an empty text: a value that the description lacks."""
+    return described is None or (type(described) is str and not described)
+
+
+def _recorded_differs(described, recorded):
+    """Whether a described value holds every recorded value and gives one of them another value.
+
+    The description lacks a value where a recorded name or list entry is missing, and where a mapping or
+    list that is read holds a null or an empty text, also under a name the run did not record: ValueError,
+    the description is incomplete. A value of another type than the recorded one cannot be read:
+    ValueError. A name or a list entry that only the description holds is otherwise not read and is no
+    difference. Every recorded part is read before the answer is given, so that a value that differs never
+    hides one that is missing or cannot be read.
+    """
+    if _no_value(described):
+        raise ValueError("SFT native description lacks a recorded value")
+    if type(described) is not type(recorded):
+        raise ValueError("SFT native description value cannot be read")
+    if type(recorded) is dict:
+        if any(_no_value(value) for value in described.values()) or any(
+            name not in described for name in recorded
+        ):
+            raise ValueError("SFT native description lacks a recorded value")
+        parts = [_recorded_differs(described[name], recorded[name]) for name in recorded]
+    elif type(recorded) is list:
+        if any(_no_value(value) for value in described) or len(described) < len(recorded):
+            raise ValueError("SFT native description lacks a recorded value")
+        parts = [_recorded_differs(value, known) for value, known in zip(described, recorded, strict=False)]
+    else:
+        parts = [described != recorded]
+    return any(parts)
+
+
+def _report_row(loaded, resumed, prepared_only):
+    """The loaded run row that a report is published on.
+
+    `prepared_only` is given for the end report of a run whose promotion was refused for good. It admits only a
+    row in stage `sft` that holds the prepared checkpoint pointer and no task checkpoint, no continuation and no
+    report of a worker that took over. The publication's conditional write is made on this same row, so a task
+    checkpoint that another worker published first refuses the report.
+    """
+    if type(prepared_only) is not bool or (prepared_only and resumed is not False):
+        raise TypeError("normal report prepared-only flag must be source-owned bool DATA")
+    record = loaded[1]
+    if prepared_only and (
+        record.get("stage") != "sft"
+        or "prepared_checkpoint_ref" not in record
+        or "task_checkpoint_ref" in record
+        or "continuation" in record
+        or _RESUMED_REPORT_FIELD in record
+    ):
+        raise ValueError("normal end report requires a run with only its prepared checkpoint")
+    return loaded
 
 
 def _object_key(context, binding, ref, kind):

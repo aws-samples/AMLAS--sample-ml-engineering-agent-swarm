@@ -235,8 +235,13 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   same-store input snapshots. Replay original COMMITTED/RUN counts and bytes,
   recheck original/staged exact refs, then use the complete original request/tag
   and output-artifact verifiers. Restore/observation performs no staging, Create,
-  deletion or record update. Interrupted records without complete evidence stay
-  unresolved; legacy uninjected submission retains its original behavior.
+  deletion or record update. [Changed 2026-11-27] The adapter is unchanged and still
+  updates no record. One caller acts on its result: the promotion of a prepared
+  checkpoint of a normal run records ACCEPTED for a CREATE_ATTEMPTED or AMBIGUOUS
+  record with its submission snapshot, after this verification and a closed check
+  of the description (see `../../control_plane/AGENTS.md`). Interrupted records
+  without complete evidence stay unresolved; legacy uninjected submission
+  retains its original behavior.
 - Campaign snapshot attachment and later transitions compare the exact original
   persisted body alongside digest/revision/state. Stored bytes support conditional
   integrity only and carry no action grant; schema1 can upgrade by the same CAS.

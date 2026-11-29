@@ -298,14 +298,14 @@ RELOAD_RESOURCE_CONTRACTS = (RELOAD_RESOURCE_CONTRACT, RELOAD_PREFERENCE_CONTRAC
 # type: a job that holds a type of one list cannot refuse the other. Base and tuned generation share a list; the
 # second is refused while the first holds its type and is submitted again after it ends.
 # Split of 2026-11-11 (before: reload 16xlarge, 12xlarge; generation 4xlarge, 8xlarge). In the full run the stages
-# after the fine-tune have no wake path and must finish inside one 8-hour session, and the two generation jobs run
-# one after the other, so generation is the capacity bottleneck. Measured in this account since 2026-10-01: list
-# jobs that received a machine selected 12xlarge 6 times and 16xlarge 4 times; 4xlarge was delivered 5 times after
-# waits of 69 to 14,985 s and missed in three 20-minute checks; 8xlarge has never been delivered. Generation
-# therefore lists 16xlarge first, then 4xlarge, then 8xlarge, and the reload keeps 12xlarge alone. In every
-# interleaving of the reload and the base generation (either order) followed by the tuned generation, the only
-# create that can be refused is the tuned generation while the base generation holds its type, and that create is
-# submitted again.
+# after the fine-tune have no wake path of their own: a worker that took the run over must finish them inside its
+# one 8-hour session (a first worker's run is taken over when its session ends). The two generation jobs run one
+# after the other, so generation is the capacity bottleneck. Measured in this account since 2026-10-01: list jobs
+# that received a machine selected 12xlarge 6 times and 16xlarge 4 times; 4xlarge was delivered 5 times after waits
+# of 69 to 14,985 s and missed in three 20-minute checks; 8xlarge has never been delivered. Generation therefore
+# lists 16xlarge first, then 4xlarge, then 8xlarge, and the reload keeps 12xlarge alone. In every interleaving of
+# the reload and the base generation (either order) followed by the tuned generation, the only create that can be
+# refused is the tuned generation while the base generation holds its type, and that create is submitted again.
 # The reload's one type is sent as a one-entry InstancePreferences list, not as a fixed InstanceType: the service
 # model of the locked SDK (botocore 1.43.127) and the API reference allow 1 to 5 entries, and the list shape keeps
 # SelectedInstanceType in the reload's status and artifacts. Not yet on record: a real create with a one-entry list

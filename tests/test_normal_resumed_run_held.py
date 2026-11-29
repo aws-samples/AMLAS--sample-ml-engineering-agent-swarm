@@ -37,6 +37,7 @@ import normal_sft_cold_fixture as cold
 import pytest
 import test_bedrock_guardrail_stop_without_trace as g
 import test_recovery_notice as declared
+from normal_run_status_answers import run_ended
 from normal_sft_cold_fixture import close, cloud_data, original_precommit, setup
 from strands.hooks import BeforeInvocationEvent, BeforeModelCallEvent, MessageAddedEvent
 from test_held_report_guardrail_assessment import EMAIL_RECORD, RECORDED_STOP
@@ -306,10 +307,11 @@ def test_a_guardrail_stop_on_the_replacement_call_ends_the_run_with_the_held_rep
         assert terminal["event"] == "run_completed" and terminal["status"] == "response_received"
         assert terminal["response"]["action"] == "guardrail_intervened"
         assert run.hold_lines == [] and type(run.record.get(RESUMED_POINTER)) is dict
-    # The status of a run in the fine-tuning stage is unchanged, and a later resume in the process that ended the
-    # run answers completed. Neither request called the model, submitted a job or built an engine.
+    # The status says that the run has ended, by the class of the stored final report's action, and a later
+    # resume in the process that ended the run answers completed. Neither request called the model, submitted a
+    # job or built an engine.
     assert run.after.status == [
-        {"event": "prompt_run_status", "status": "unavailable", "run_id": run_id, "found": False}
+        run_ended(run_id, run.record["sft"]["native_job_arn"], terminal["response"]["action"])
     ]
     assert run.after.again == [{"event": "resume_state", "state": "completed", "run_id": run_id}]
     assert run.after.started_nothing
@@ -385,7 +387,7 @@ def test_a_hold_on_a_later_model_call_after_a_tool_cycle_ends_the_same_way(monke
     assert terminal["response"]["data"]["tools_used"] == []
     assert EARLIER_ACTIONS in terminal["response"]["message"]
     assert run.after.status == [
-        {"event": "prompt_run_status", "status": "unavailable", "run_id": run.state.run_id, "found": False}
+        run_ended(run.state.run_id, run.record["sft"]["native_job_arn"], "input_admission_held")
     ]
     assert run.after.again == [{"event": "resume_state", "state": "completed", "run_id": run.state.run_id}]
     assert run.after.started_nothing
@@ -424,7 +426,7 @@ def test_a_hold_set_by_the_backend_before_the_model_call_ends_the_same_way(monke
     assert run.new_training == run.new_processing == 0
     assert terminal["response"]["data"].get("guardrail_assessment") is None
     assert run.after.status == [
-        {"event": "prompt_run_status", "status": "unavailable", "run_id": run.state.run_id, "found": False}
+        run_ended(run.state.run_id, run.record["sft"]["native_job_arn"], "input_admission_held")
     ]
     assert run.after.again == [{"event": "resume_state", "state": "completed", "run_id": run.state.run_id}]
     assert run.after.started_nothing

@@ -61,7 +61,7 @@ def _bearer_token_expired(token: str) -> bool | None:
         raw = token
         prefix = "bedrock-api-key-"
         if raw.startswith(prefix):
-            raw = raw[len(prefix):]
+            raw = raw[len(prefix) :]
         # base64 in the token may be missing padding — pad to a multiple of 4.
         raw += "=" * (-len(raw) % 4)
         decoded = base64.b64decode(raw).decode("utf-8", "replace")
@@ -70,9 +70,7 @@ def _bearer_token_expired(token: str) -> bool | None:
         expires = int(params.get("X-Amz-Expires", "0"))
         if not amz_date or expires <= 0:
             return None
-        start = datetime.datetime.strptime(amz_date, "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=datetime.UTC
-        )
+        start = datetime.datetime.strptime(amz_date, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
         exp = start + datetime.timedelta(seconds=expires)
         return datetime.datetime.now(datetime.UTC) >= exp
     except Exception:
@@ -104,9 +102,7 @@ def neutralize_stale_bearer_token(profile: str | None) -> bool:
             _BEARER_TOKEN_ENV,
         )
         return True
-    if env_with_compat("AMLAS_KEEP_BEDROCK_BEARER_TOKEN", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    ):
+    if env_with_compat("AMLAS_KEEP_BEDROCK_BEARER_TOKEN", "").strip().lower() in ("1", "true", "yes", "on"):
         return False
     expired = _bearer_token_expired(token)
     # Expired/undecodable → always drop. Valid but a profile is configured → drop
@@ -114,8 +110,7 @@ def neutralize_stale_bearer_token(profile: str | None) -> bool:
     if expired in (True, None) or profile:
         os.environ.pop(_BEARER_TOKEN_ENV, None)
         logger.info(
-            "Neutralized inherited %s (expired=%s, profile=%s) — using AWS profile "
-            "SigV4 chain for Bedrock",
+            "Neutralized inherited %s (expired=%s, profile=%s) — using AWS profile SigV4 chain for Bedrock",
             _BEARER_TOKEN_ENV,
             expired,
             profile or "<default-chain>",
@@ -144,6 +139,11 @@ _CREDENTIAL_ERROR_MARKERS = (
 )
 
 
+# The start of the re-auth message below. A reader that has to tell this message from an answer of
+# the chat agent uses this constant, so the message and its reading change together.
+CREDENTIAL_DIAGNOSTIC_PREFIX = "🔐 **AWS credentials for `"
+
+
 def diagnose_aws_error(exc: Exception, profile: str | None) -> str | None:
     """Return an actionable re-auth message if ``exc`` looks like a creds failure.
 
@@ -157,11 +157,9 @@ def diagnose_aws_error(exc: Exception, profile: str | None) -> str | None:
     if not any(marker in text for marker in _CREDENTIAL_ERROR_MARKERS):
         return None
     prof = profile or "your default AWS profile"
-    login = (
-        f"aws sso login --profile {profile}" if profile else "aws sso login"
-    )
+    login = f"aws sso login --profile {profile}" if profile else "aws sso login"
     return (
-        f"🔐 **AWS credentials for `{prof}` are missing or expired.**\n"
+        f"{CREDENTIAL_DIAGNOSTIC_PREFIX}{prof}` are missing or expired.**\n"
         f"The chat agent could not reach Bedrock. Re-authenticate, then relaunch:\n\n"
         f"  • AWS SSO:            `{login}`\n"
         f"  • or refresh your standard AWS credential chain "

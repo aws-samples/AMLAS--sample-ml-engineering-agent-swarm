@@ -10,8 +10,9 @@ is being answered, its worker holds the busy mark, so a poll does not add the ke
 unavailable.
 
 The controls pin what stays as it was: a run without a report, another session, a row in the fine-tuning stage,
-a run that the original worker finished in the fine-tuning stage, and a resume request in a deployment that does
-not approve fine-tuning.
+and a resume request in a deployment that does not approve fine-tuning. One more control is a run that the
+original worker finished in the fine-tuning stage: its status names the ended job and the stored report and adds
+no ended key.
 
 Fixtures establish source behaviour over neutral native ports, not native storage or a deployed run.
 """
@@ -26,6 +27,7 @@ import threading
 
 import pytest
 from bedrock_agentcore.runtime.context import BedrockAgentCoreContext
+from normal_run_status_answers import job_ended
 from normal_sft_cold_fixture import close, cloud_data, finish_generation_pair, original_precommit, setup
 from test_normal_prompt_report_durability import RUN, enrolled, mutation_calls, report_parts, rewrite_record
 from test_normal_run_checkpoint import PROMPT, collect
@@ -495,7 +497,7 @@ def test_resume_without_the_fine_tuning_approval_answers_as_before(normal_work, 
 def test_a_run_the_original_worker_finished_in_the_fine_tuning_stage_carries_no_ended_key(
     monkeypatch, tmp_path
 ):
-    """Control: a row in the fine-tuning stage keeps its answers while its job runs and after the run finished."""
+    """Control: a row in the fine-tuning stage adds no ended key, while its job runs and after the run."""
 
     async def read(payload):
         return [e async for e in runtime.agent_invocation(payload) if e.get("event") != "heartbeat"]
@@ -513,11 +515,13 @@ def test_a_run_the_original_worker_finished_in_the_fine_tuning_stage_carries_no_
             assert terminal[-1]["event"] == "run_completed"
             record = json.loads(state.ports.items["PROMPT_RUN#" + state.run_id]["record"]["S"])
             assert record["stage"] == "sft" and type(record.get("report_checkpoint_ref")) is dict
-            # The report is kept and readable, and the status still says nothing about an end.
+            # The report is kept and readable. The status names the ended job and the stored report, and it
+            # still says nothing about an end of the run: a first worker's report alone does not prove one.
             report = await read({"action": "get_prompt_report", "run_id": state.run_id})
             assert report[0]["status"] == "available" and report[0]["report"] == terminal[-1]
+            job_arn = pending[0]["progress"]["native_job_arn"]
             assert await read({"action": "get_prompt_run_status", "run_id": state.run_id}) == [
-                unavailable(state.run_id)
+                job_ended(state.run_id, job_arn, "Completed", "job_ended", "original")
             ]
         finally:
             await close(state)
