@@ -9,12 +9,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("job_name", ["test-plan", "test-part"])
 @pytest.mark.parametrize("workflow", ["gitlab", "github"])
-def test_verify_provisions_cpu_and_metadata_before_complete_pytest(workflow):
+def test_test_jobs_provision_cpu_and_metadata_before_complete_pytest(workflow, job_name):
+    """The job that collects the suite and each job that runs a part of it provision before pytest starts."""
     if workflow == "gitlab":
-        steps = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())["verify"]["script"]
+        steps = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())[job_name]["script"]
     else:
-        job = yaml.safe_load((ROOT / ".github/workflows/public-release.yml").read_text())["jobs"]["verify"]
+        job = yaml.safe_load((ROOT / ".github/workflows/public-release.yml").read_text())["jobs"][job_name]
         steps = [s.get("run", "") for s in job["steps"]]
     text = "\n".join(steps)
     assert "scripts/provision_qwen_cpu_tests.sh" in text, "real Qwen CPU provisioning missing"

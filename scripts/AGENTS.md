@@ -160,4 +160,4 @@ proves the guards against the fake native state; it does not prove live AWS clea
 | Path | Covers |
 | --- | --- |
 | `lib/AGENTS.md` | Maintained lib boundary |
-| `ci_shard/AGENTS.md` | Sharded full-CI tools: plan, shard plugin, merge, orchestrator, observer and equality checks |
+| `ci_shard/AGENTS.md` | Sharded full-CI tools: plan, shard plugin, merge, orchestrator, observer and equality checks; the durations asset and the parts tool of the hosted pipelines |

@@ -18,6 +18,26 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   mutation that must fail them, the single pipeline's docker flags with only the shard differences, and refusal of
   an original asset that changed. They contain no skip, so the suite's skip count is unchanged. They prove the tools
   against the file formats; they say nothing about a sharded run of the whole suite.
+- 2026-11-29. `test_ci_shard_durations.py` requires `scripts/ci_shard/shard-durations.json` to be the canonical
+  output of the plan tool's durations command and to hold test ids and seconds only. It collects this tree in a
+  child `pytest --collect-only` process and requires the plan for eight parts to put every id into exactly one
+  non-empty part, also with one added id that the file does not know. The child collection needs the complete test
+  environment. It contains no skip.
+- 2026-11-29. `test_ci_hosted_parts.py` starts `scripts/ci_shard/hosted_parts.py` the way a pipeline step starts
+  it, on a small suite in a temporary folder with real `pytest` children. It requires one pinned plan from one
+  collection with the run's nonce and another pin for another nonce, the five report files of every part, the same
+  output on the step's standard output as in the kept log, no report in the checkout during or after a run, and a
+  kept report with exit code 1 for a failing part. It requires exit code 2 and no started test for each refused
+  plan or part step. It requires exit code 2 and no merged file for a missing part, another number of parts, a
+  report built on another plan, an id that ran twice, an id outside the plan, an id that did not run and a plan
+  that differs from its pin. It contains no skip.
+- 2026-11-29. `test_hosted_test_parts_contract.py` reads both pipeline files. It requires the same three steps of
+  `scripts/ci_shard/hosted_parts.py` with the same options on both hosts, the unchanged module-pytest command after
+  `--`, one number of parts in the plan step, the matrix and the merge step of each file, and the same number in
+  both files. It requires every part index once, a closing job `verify` that needs the plan job and every part
+  job, reports that are kept after a failure, the plan outside the checkout while the tests run, later GitLab
+  stages that still wait for the whole `verify` stage, and a commit id on every action of the public workflow.
+  Nineteen changed copies of the two files show that each requirement is checked by itself.
 
 - `test_qwen_sft_bounded_status.py` exercises the registered read-only SFT tool
   with an actual typed store and a declared already-verified observation. The real
@@ -1771,11 +1791,11 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   route. Ordinary fake API responses grant no deployed runtime, durable session,
   async task health, training or quality evidence.
 
-- `test_qwen_cpu_ci_provisioning.py` requires both real CI paths to provision the dedicated hashed CPU closure and exact five metadata pins before complete pytest, plus a strict CPU dependency audit. It retains corrupt-byte/destination refusal and CPU-only/no-CUDA checks; actual tokenizer/TinyQwen/PEFT cases remain required rather than skipped.
+- `test_qwen_cpu_ci_provisioning.py` requires the jobs `test-plan` and `test-part` of both real CI paths to provision the dedicated hashed CPU closure and exact five metadata pins before they start pytest, plus a strict CPU dependency audit. It retains corrupt-byte/destination refusal and CPU-only/no-CUDA checks; actual tokenizer/TinyQwen/PEFT cases remain required rather than skipped.
 
 - `test_audit_pin_sets.py` runs `scripts/audit_pin_sets.py` as a subprocess on a generated tree with an offline stand-in. It writes the stand-in as a `pip_audit` package in its temporary folder and puts that folder on `PYTHONPATH` for the script. It requires the script to refuse `--pip-audit` with a usage error and exit code 2 before running anything. It requires exit code 2 for `--root --help`, with `usage:` and `argument --root: expected one argument` on standard error, empty standard output, and no start of the check tool. It requires every tool start to use the test's interpreter, `-P`, `-m`, `pip_audit`, the fixed options, and the requirements and report files for that round in the script's own temporary directory. It puts a `pip_audit` package in the working folder and requires that it does not run, that all four rounds use the stand-in named in `PYTHONPATH`, that each start includes `-P`, and that the reported row still makes the script exit with code 1. It checks all three sets and their fixed options. It covers clean reports, unaccepted rows, ID and alias matches, inclusive expiry, and rejection of expired, unmatched, incomplete, or wrong-scope entries. It covers tool version mismatches and three tool errors. It sets `TMPDIR` for the script's process to a temporary directory below the test's own temporary folder, so the test file also passes where the system temp folder is absent or read-only. It requires exit code 1 when the tool writes a complete report with no rows and exits with code 1 or with a code other than 0 or 1, a report leaves out a pin, the tool reports a pin as skipped, a tool file names no version or is absent, or a requirement has no lowest version. A single-set run leaves other sets' entries alone. It checks the shipped file's empty state and format and the repository's shared uv version. It runs without skips.
 
-- `test_github_workflow_contract.py` requires `uv run --frozen --no-sync python scripts/audit_pin_sets.py` exactly once in the GitLab `pip-audit` job script. It requires the same line exactly once as a step in the GitHub `verify` job. It runs the fetch step of `processing-bootstrap` with `bash -e` and a stand-in `docker` and checks that the pulls use `linux/amd64` and run in order, with a second pull only if the first fails. It checks that success passes on the reference that was pulled and that two refusals pass on nothing, fail the step, and end with a line saying no source delivered the image. It also checks that each container step runs the supplied reference once when the variable is set and fails without starting a container when it is unset. Nine changed copies of the workflow text show that each part is checked.
+- `test_github_workflow_contract.py` requires `uv run --frozen --no-sync python scripts/audit_pin_sets.py` exactly once in the GitLab `pip-audit` job script. It requires the same line exactly once as a step in the GitHub `verify` job. It applies the provisioning, temp-directory and module-pytest requirements to the jobs `test-plan` and `test-part`, which hand the unchanged module-pytest command to `scripts/ci_shard/hosted_parts.py`, and requires the later checks in `verify` after the merge step. It requires limits of 10, 60, 10 and 30 minutes for `test-plan`, `test-part`, `verify` and `processing-bootstrap` on GitHub and of 10 minutes, 100 minutes and 10 minutes for the three test jobs on GitLab, none of which may fail without failing the pipeline. It allows one conditional step, the report upload that ends `test-part`, with the condition `${{ !cancelled() }}`; fourteen changed copies of the workflow text show that every other condition and every `continue-on-error` is noticed. It runs the fetch step of `processing-bootstrap` with `bash -e` and a stand-in `docker` and checks that the pulls use `linux/amd64` and run in order, with a second pull only if the first fails. It checks that success passes on the reference that was pulled and that two refusals pass on nothing, fail the step, and end with a line saying no source delivered the image. It also checks that each container step runs the supplied reference once when the variable is set and fails without starting a container when it is unset. Nine changed copies of the workflow text show that each part is checked.
 
 - Governance regressions distinguish exact reviewed public model commits from
   numeric fragments, altered tokens and separately retained private identifiers.

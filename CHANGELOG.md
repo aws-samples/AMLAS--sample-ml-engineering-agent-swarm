@@ -8,6 +8,12 @@ The numbers `0.01` to `0.05` were assigned afterwards. Releases `0.01` to `0.05`
 
 ## [Unreleased]
 
+## [0.16] - 2026-11-29
+
+### Changed
+
+- Changed the hosted test jobs in `.github/workflows/public-release.yml` and `.gitlab-ci.yml` to run the test suite in eight parallel parts where one job had run it in one process. One job collected the suite once and planned the parts from the seconds in `scripts/ci_shard/shard-durations.json`, eight jobs each ran one part, and the closing job `verify` checked that every collected test had run exactly once before it ran the later checks. Each job got a time limit of twice its estimated time.
+
 ## [0.15] - 2026-11-29
 
 ### Added

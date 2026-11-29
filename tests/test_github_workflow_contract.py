@@ -21,25 +21,37 @@ GITLAB_TRAINING_LOCK_AUDIT = (
     "--strict --disable-pip --vulnerability-service osv"
 )
 PIN_SET_CHECK = "uv run --frozen --no-sync python scripts/audit_pin_sets.py"
+# The suite runs in parts: one job collects it once and plans the parts, one job per part runs its tests,
+# and the closing job verify proves that every collected test ran exactly once before the later checks.
+TEST_JOBS = ("test-plan", "test-part")
+PARTS_TOOL = ["uv", "run", "--frozen", "--no-sync", "python", "scripts/ci_shard/hosted_parts.py"]
+MODULE_PYTEST = ["python", "-m", "pytest", "-q", "tests"]
+
+
+def _job(name):
+    return yaml.safe_load(WORKFLOW.read_text())["jobs"][name]
 
 
 def _verify_job():
-    return yaml.safe_load(WORKFLOW.read_text())["jobs"]["verify"]
+    return _job("verify")
 
 
-def _run_commands():
-    return [step["run"] for step in _verify_job()["steps"] if "run" in step]
+def _run_commands(name="verify"):
+    return [step["run"] for step in _job(name)["steps"] if "run" in step]
 
 
-def test_release_provisions_the_declared_full_test_extras_and_node():
+@pytest.mark.parametrize("name", [*TEST_JOBS, "verify"])
+def test_release_provisions_the_declared_full_test_extras_and_node(name):
     """Native collection imports CDK; the full cohort includes managed CPU APIs."""
-    commands = _run_commands()
+    commands = _run_commands(name)
     sync = next(command for command in commands if command.startswith("uv sync "))
     tokens = shlex.split(sync)
     extras = {tokens[i + 1] for i, token in enumerate(tokens) if token == "--extra"}
     assert {"dev", "security", "cdk", "agents", "runtime-cpu"} <= extras
     assert "--frozen" in tokens
-    steps = _verify_job()["steps"]
+    if name not in TEST_JOBS:
+        return
+    steps = _job(name)["steps"]
     node = next((step for step in steps if step.get("uses", "").startswith("actions/setup-node@")), None)
     assert node is not None, "CDK/jsii must have an explicit supported Node prerequisite"
     assert re.fullmatch(r"actions/setup-node@[a-f0-9]{40}", node["uses"])
@@ -47,9 +59,10 @@ def test_release_provisions_the_declared_full_test_extras_and_node():
     assert steps.index(node) < next(i for i, step in enumerate(steps) if step.get("run") == sync)
 
 
-def test_release_uses_a_scoped_runner_temp_directory_before_tests():
+@pytest.mark.parametrize("name", [*TEST_JOBS, "verify"])
+def test_release_uses_a_scoped_runner_temp_directory_before_tests(name):
     """Ownership tests need TMPDIR; source checkout must stay separate from output."""
-    job = _verify_job()
+    job = _job(name)
     value = job.get("env", {}).get("TMPDIR", "")
     # GitHub's context-availability table excludes runner from jobs.<job_id>.env.
     # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
@@ -67,22 +80,29 @@ def test_release_uses_a_scoped_runner_temp_directory_before_tests():
     checkout = Path("/workspace/repository")
     resolved = Path(value.replace("${{ github.workspace }}", str(checkout))).resolve()
     assert resolved != checkout and checkout not in resolved.parents
-    commands = _run_commands()
+    commands = _run_commands(name)
     prepare = next((i for i, command in enumerate(commands) if 'mkdir -p "$TMPDIR"' in command), None)
-    tests = next(i for i, command in enumerate(commands) if "pytest" in command)
+    first_use = "pytest" if name in TEST_JOBS else "uv sync "
+    tests = next(i for i, command in enumerate(commands) if first_use in command)
     assert prepare is not None and prepare < tests
 
 
-def test_release_executes_module_pytest_without_dropping_provisioned_extras():
+@pytest.mark.parametrize("name", TEST_JOBS)
+def test_release_executes_module_pytest_without_dropping_provisioned_extras(name):
     """Console pytest omitted repo-root imports and uv resync can discard CDK."""
-    commands = _run_commands()
-    tests = next(command for command in commands if "pytest" in command)
-    tokens = shlex.split(tests)
-    assert tokens[:6] == ["uv", "run", "--frozen", "--no-sync", "python", "-m"]
-    assert tokens[6:] == ["pytest", "-q", "tests"]
-    for command in commands:
-        if "uv run " in command:
-            assert "uv run --frozen --no-sync " in command
+    commands = _run_commands(name)
+    tests = [command for command in commands if "pytest" in command]
+    assert len(tests) == 1, "one step of the job starts pytest"
+    tokens = shlex.split(tests[0])
+    assert tokens[:6] == PARTS_TOOL, "the parts tool runs in the provisioned environment"
+    assert tokens[tokens.index("--") + 1 :] == MODULE_PYTEST, (
+        "the tool gets the unchanged module-pytest command"
+    )
+    assert tokens.count("--") == 1
+    for job in [*TEST_JOBS, "verify"]:
+        for command in _run_commands(job):
+            if "uv run " in command:
+                assert "uv run --frozen --no-sync " in command
 
 
 def test_release_keeps_required_security_checks_and_read_only_permissions():
@@ -275,9 +295,16 @@ FETCHED_IMAGE = "${" + FETCHED_IMAGE_VARIABLE + ":?}"
 
 
 def test_release_jobs_stop_at_their_time_limits():
-    """A passing verify job measured 77 minutes; neither job may run to the platform default."""
+    """Each limit is twice the job's estimated time, rounded up to ten minutes; no job runs to the platform default.
+
+    A part: 1,073.5 s of planned tests times 1.42 (this host against the machine that measured the durations, on
+    the long tests) plus 24 s of set-up and 40 s of start-up and collection is 1,588 s; twice that is 53 minutes.
+    The plan job: 24 s plus 40 s of collection. The closing job: 24 s of set-up plus 145 s of later checks.
+    """
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    assert jobs["verify"]["timeout-minutes"] == 180
+    assert jobs["test-plan"]["timeout-minutes"] == 10
+    assert jobs["test-part"]["timeout-minutes"] == 60
+    assert jobs["verify"]["timeout-minutes"] == 10
     assert jobs["processing-bootstrap"]["timeout-minutes"] == 30
 
 
@@ -293,9 +320,9 @@ def _start_step_script(script, environment, folder=None):
     )
 
 
-def _run_environment_transport(tmp_path, exports):
+def _run_environment_transport(tmp_path, exports, name):
     """Run the provisioning step's lines after the provisioning script against a prepared environment.sh."""
-    commands = _run_commands()
+    commands = _run_commands(name)
     step = next(command for command in commands if '>> "$GITHUB_ENV"' in command)
     assert commands.index(step) < next(i for i, command in enumerate(commands) if "pytest" in command)
     lines = step.splitlines()
@@ -315,14 +342,15 @@ def _run_environment_transport(tmp_path, exports):
     return result, github_env.read_text()
 
 
-def test_release_transports_the_provisioned_evaluation_file_to_the_pytest_step(tmp_path):
+@pytest.mark.parametrize("name", TEST_JOBS)
+def test_release_transports_the_provisioned_evaluation_file_to_the_pytest_step(name, tmp_path):
     """Each step is a new shell: what environment.sh exports reaches pytest only through GITHUB_ENV."""
     exports = {
         "PYTHONPATH": "/provisioned/site:/checkout/src",
         "AMLAS_QWEN_TEST_METADATA": "/provisioned/metadata",
         EVALUATION_FILE_VARIABLE: "/provisioned/evaluation/test.parquet",
     }
-    result, written = _run_environment_transport(tmp_path, exports)
+    result, written = _run_environment_transport(tmp_path, exports, name)
     assert result.returncode == 0, result.stderr
     assert dict(line.split("=", 1) for line in written.splitlines()) == {
         **exports,
@@ -332,41 +360,72 @@ def test_release_transports_the_provisioned_evaluation_file_to_the_pytest_step(t
     }
 
 
-def test_release_refuses_a_provisioned_environment_without_the_evaluation_file(tmp_path):
+@pytest.mark.parametrize("name", TEST_JOBS)
+def test_release_refuses_a_provisioned_environment_without_the_evaluation_file(name, tmp_path):
     """A missing file must stop the provisioning step, not 101 tests one hour later."""
     exports = {"PYTHONPATH": "/provisioned/site", "AMLAS_QWEN_TEST_METADATA": "/provisioned/metadata"}
-    result, written = _run_environment_transport(tmp_path, exports)
+    result, written = _run_environment_transport(tmp_path, exports, name)
     assert result.returncode != 0
     assert EVALUATION_FILE_VARIABLE in result.stderr
     assert written == ""
 
 
-def test_gitlab_verify_sources_the_provisioned_environment_on_a_large_runner():
+GITLAB_PLAN_STEP = (
+    "uv run --frozen --no-sync python scripts/ci_shard/hosted_parts.py plan --parts 8"
+    ' --nonce "$CI_PIPELINE_ID" --out ci-parts -- python -m pytest -q tests'
+)
+GITLAB_PART_STEP = (
+    'uv run --frozen --no-sync python scripts/ci_shard/hosted_parts.py part --index "$PART"'
+    ' --plan-dir "$TMPDIR/ci-parts" --report-dir ci-parts -- python -m pytest -q tests'
+)
+GITLAB_MERGE_STEP = "python scripts/ci_shard/hosted_parts.py merge --parts 8 --run-dir ci-parts"
+# Twice the estimated time, rounded up to ten minutes. A part: 1,073.5 s of planned tests times 2.6 (this host
+# against the machine that measured the durations, on the long tests) plus 74.3 s of set-up and 80 s of start-up
+# and collection is 2,945 s; twice that is 98.2 minutes. The plan job: 74.3 s plus 80 s. The closing job: 74.3 s
+# of set-up plus 39 s for its two later checks.
+GITLAB_TEST_JOB_STEPS = {"test-plan": GITLAB_PLAN_STEP, "test-part": GITLAB_PART_STEP}
+GITLAB_LIMITS = {"test-plan": "10 minutes", "test-part": "100 minutes", "verify": "10 minutes"}
+
+
+def test_gitlab_test_jobs_source_the_provisioned_environment_on_a_large_runner():
     """The script lines share one shell; the complete cohort needs more than the smallest runner size."""
-    job = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())["verify"]
-    script = job["script"]
-    provision = script.index('bash scripts/provision_qwen_cpu_tests.sh "$TMPDIR/qwen-cpu-tests"')
-    source = script.index('source "$TMPDIR/qwen-cpu-tests/environment.sh"')
-    tests = script.index("uv run --frozen --no-sync python -m pytest -q tests")
-    assert provision < source < tests
-    assert sorted(job["tags"]) == LARGE_AMD64_RUNNER
-    assert job["timeout"] == "3 hours"
-    assert not job.get("allow_failure", False), "a failing complete cohort must fail the pipeline"
-    assert job.get("when", "on_success") == "on_success"
-
-
-def test_a_gitlab_verify_job_that_may_fail_is_noticed(tmp_path, monkeypatch):
-    text = (ROOT / ".gitlab-ci.yml").read_text()
-    assert text.count(VERIFY_STAGE_HEADER) == 1, (
-        "the real job header must be present for the mutation to mean anything"
+    pipeline = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())
+    for name, step in GITLAB_TEST_JOB_STEPS.items():
+        script = pipeline[name]["script"]
+        provision = script.index('bash scripts/provision_qwen_cpu_tests.sh "$TMPDIR/qwen-cpu-tests"')
+        source = script.index('source "$TMPDIR/qwen-cpu-tests/environment.sh"')
+        tests = script.index(step)
+        assert provision < source < tests
+        assert [line for line in script if "pytest" in line] == [step], f"one line of {name} starts pytest"
+    script = pipeline["verify"]["script"]
+    merge = script.index(GITLAB_MERGE_STEP)
+    governance = script.index(
+        "uv run --frozen --no-sync python scripts/verify_repository_governance.py --scan-tree --ref HEAD"
     )
+    ruff = script.index("uv run --frozen --no-sync ruff check src scripts infra tests")
+    assert merge < governance < ruff, "the later checks run after the proof that every test ran once"
+    for name, limit in GITLAB_LIMITS.items():
+        job = pipeline[name]
+        assert job["stage"] == "verify"
+        assert sorted(job["tags"]) == LARGE_AMD64_RUNNER
+        assert job["timeout"] == limit
+        assert not job.get("allow_failure", False), "a failing complete cohort must fail the pipeline"
+        assert job.get("when", "on_success") == "on_success"
+        assert "rules" not in job and "only" not in job and "except" not in job
+
+
+@pytest.mark.parametrize("name", ["verify", "test-plan", "test-part"])
+def test_a_gitlab_test_job_that_may_fail_is_noticed(name, tmp_path, monkeypatch):
+    header = VERIFY_STAGE_HEADER.replace("verify:", f"{name}:")
+    text = (ROOT / ".gitlab-ci.yml").read_text()
+    assert text.count(header) == 1, "the real job header must be present for the mutation to mean anything"
     copy = tmp_path / ".gitlab-ci.yml"
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     copy.write_text(text)
-    test_gitlab_verify_sources_the_provisioned_environment_on_a_large_runner()
-    copy.write_text(text.replace(VERIFY_STAGE_HEADER, VERIFY_STAGE_HEADER + "  allow_failure: true\n"))
+    test_gitlab_test_jobs_source_the_provisioned_environment_on_a_large_runner()
+    copy.write_text(text.replace(header, header + "  allow_failure: true\n"))
     with pytest.raises(AssertionError):
-        test_gitlab_verify_sources_the_provisioned_environment_on_a_large_runner()
+        test_gitlab_test_jobs_source_the_provisioned_environment_on_a_large_runner()
 
 
 def _initializer_container_options(workflow_text):
@@ -656,23 +715,43 @@ def test_each_github_initializer_command_is_checked_by_itself(original, mutated,
             _require_github_initializer_script_behaviour(changed, tmp_path)
 
 
+REPORT_KEPT_ALSO_AFTER_A_FAILURE = "${{ !cancelled() }}"
+
+
 def _require_unconditional_release_jobs(workflow_text):
-    """A job or step with a condition, or one allowed to fail, can leave its check undone under a green result."""
+    """A job or step with a condition, or one allowed to fail, can leave its check undone under a green result.
+
+    One step carries a condition: the last step of a part hands its report on also when the part failed. That
+    condition can only add a run of the step, and no check follows the step.
+    """
     jobs = yaml.safe_load(workflow_text)["jobs"]
-    assert sorted(jobs) == ["processing-bootstrap", "verify"]
+    assert sorted(jobs) == ["processing-bootstrap", "test-part", "test-plan", "verify"]
     for name, job in jobs.items():
         assert "if" not in job, f"job {name} is conditional"
         assert not job.get("continue-on-error", False), f"job {name} may fail"
         for step in job["steps"]:
-            assert "if" not in step, f"a step of {name} is conditional: {step}"
             assert not step.get("continue-on-error", False), f"a step of {name} may fail: {step}"
+            if name == "test-part" and step is job["steps"][-1]:
+                assert step.get("uses", "").startswith("actions/upload-artifact@")
+                assert step.get("if") == REPORT_KEPT_ALSO_AFTER_A_FAILURE, (
+                    f"the report step of {name}: {step}"
+                )
+                continue
+            assert "if" not in step, f"a step of {name} is conditional: {step}"
 
 
 def test_no_release_job_or_step_is_conditional_or_allowed_to_fail():
     _require_unconditional_release_jobs(WORKFLOW.read_text())
 
 
-PYTEST_STEP = "      - run: uv run --frozen --no-sync python -m pytest -q tests\n"
+PYTEST_STEP = (
+    "      - name: Run this part of the suite\n"
+    '        run: uv run --frozen --no-sync python scripts/ci_shard/hosted_parts.py part --index "$PART"'
+    ' --plan-dir "$RUNNER_TEMP/ci-parts" --report-dir "$RUNNER_TEMP/ci-parts" -- python -m pytest -q tests\n'
+)
+PLAN_STEP_NAME = "      - name: Plan the parts of the suite from this run's own collection\n"
+MERGE_STEP_NAME = "      - name: Prove that every collected test ran exactly once\n"
+REPORT_STEP_CONDITION = "        if: ${{ !cancelled() }}\n"
 
 
 @pytest.mark.parametrize(
@@ -687,10 +766,41 @@ PYTEST_STEP = "      - run: uv run --frozen --no-sync python -m pytest -q tests\
         pytest.param(
             PYTEST_STEP, PYTEST_STEP + "        continue-on-error: true\n", id="pytest-step-may-fail"
         ),
+        pytest.param(PLAN_STEP_NAME, PLAN_STEP_NAME + "        if: false\n", id="plan-step-disabled"),
+        pytest.param(MERGE_STEP_NAME, MERGE_STEP_NAME + "        if: false\n", id="merge-step-disabled"),
+        pytest.param(
+            MERGE_STEP_NAME, MERGE_STEP_NAME + "        continue-on-error: true\n", id="merge-step-may-fail"
+        ),
+        pytest.param(
+            REPORT_STEP_CONDITION, "        if: ${{ success() }}\n", id="report-step-only-after-success"
+        ),
+        pytest.param(
+            REPORT_STEP_CONDITION, "        if: ${{ always() }}\n", id="report-step-with-another-condition"
+        ),
         pytest.param(
             "  verify:\n    runs-on: ubuntu-latest\n",
             "  verify:\n    if: false\n    runs-on: ubuntu-latest\n",
             id="verify-job-disabled",
+        ),
+        pytest.param(
+            "  verify:\n    runs-on: ubuntu-latest\n",
+            "  verify:\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n",
+            id="verify-job-runs-after-a-failed-part",
+        ),
+        pytest.param(
+            "  test-plan:\n    runs-on: ubuntu-latest\n",
+            "  test-plan:\n    if: false\n    runs-on: ubuntu-latest\n",
+            id="plan-job-disabled",
+        ),
+        pytest.param(
+            "  test-part:\n    runs-on: ubuntu-latest\n",
+            "  test-part:\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n",
+            id="part-jobs-on-push-only",
+        ),
+        pytest.param(
+            "  test-part:\n    runs-on: ubuntu-latest\n",
+            "  test-part:\n    continue-on-error: true\n    runs-on: ubuntu-latest\n",
+            id="part-jobs-may-fail",
         ),
         pytest.param(
             "  processing-bootstrap:\n    runs-on: ubuntu-latest\n",

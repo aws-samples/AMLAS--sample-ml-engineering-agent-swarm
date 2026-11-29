@@ -10,7 +10,11 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
 
 ## Local Contracts
 
-- The complete Python verify step provisions `scripts/qwen_cpu_test.requirements.lock` and the five immutable public metadata files with `provision_qwen_cpu_tests.sh`, transports its fixed environment through `GITHUB_ENV` and runs the unchanged module-pytest command in the next step. The same step transports `AMLAS_TEST_HUMANEVAL_PARQUET`, the path of the pinned public evaluation file that the provisioning script fetches and verifies, and stops when the provisioned environment does not carry it. CPU dependencies are audited separately with strict hashed requirements and OSV (official CPU local version is absent from PyPI); GPU/runtime requirements and required Rust profiles remain unchanged.
+- The test suite runs in eight parts. `test-plan` checks DOX before any dependency install, collects the suite once and writes the pinned plan with `scripts/ci_shard/hosted_parts.py plan --parts 8`; the plan's nonce is the run id and the run attempt. It hands the plan on as the artifact `ci-plan`. `test-part` is a matrix of the part indexes 0 to 7 with `fail-fast: false`; each job downloads `ci-plan`, runs `hosted_parts.py part --index "$PART"` and uploads its report as `ci-part-<index>`. That upload is the job's last step and the only conditional step of the workflow; its condition `${{ !cancelled() }}` keeps the report of a failed part. `verify` needs `test-plan` and `test-part`, downloads the plan and every report, and runs `hosted_parts.py merge --parts 8` before it installs anything. The merge refuses a missing, doubled or extra test id and a report built on another plan, and it fails when a part failed. The later checks of `verify` follow it and run once. No job has a condition: when a part fails, `verify` does not run and the workflow run fails.
+- The plan and the reports lie under `${{ runner.temp }}/ci-parts`, outside the checkout, so the tests see the checkout without them.
+- `actions/download-artifact` is pinned to the commit of its release tag `v4.3.0`, in the release line of the pinned `actions/upload-artifact`. Every action is named by a commit id.
+
+- The jobs `test-plan` and `test-part` each provision `scripts/qwen_cpu_test.requirements.lock` and the five immutable public metadata files with `provision_qwen_cpu_tests.sh` and transport the fixed environment through `GITHUB_ENV`. A later step hands the unchanged module-pytest command to `scripts/ci_shard/hosted_parts.py` after `--`. The provisioning step transports `AMLAS_TEST_HUMANEVAL_PARQUET`, the path of the pinned public evaluation file that the provisioning script fetches and verifies, and stops when the provisioned environment does not carry it. CPU dependencies are audited separately with strict hashed requirements and OSV (official CPU local version is absent from PyPI); GPU/runtime requirements and required Rust profiles remain unchanged.
 
 - Maintain the interfaces and file formats owned by the modules listed below; parent contracts apply.
 - Dependency audit inputs retain uv-exported hashes; `pip-audit --disable-pip`
@@ -53,7 +57,7 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   binary's unit tests share one fixed directory and its lock. The native startup
   test refuses any capability outside that set. The descriptor handoff test needs
   an open-file limit above 4096.
-- The `verify` job has a 180-minute limit; `processing-bootstrap` has a 30-minute limit.
+- Each limit of a test job is twice the job's estimated time, rounded up to ten minutes. `test-part` has a 60-minute limit: the slowest part of the plan holds 1,073.5 s of tests as the durations file measured them, this host needed up to 1.42 times as long on the long tests, and set-up, start-up and collection took 64 s, which gives 1,588 s. `test-plan` has a 10-minute limit for those 64 s. `verify` has a 10-minute limit for 24 s of set-up and 145 s of later checks. `processing-bootstrap` has a 30-minute limit.
 
 - `public-release.yml` supplies required source and regression checks. Its success
   alone is not public-release qualification: the root's GitHub release gate also

@@ -4,7 +4,8 @@
 
 Own the tools that split the python phase of the full CI into several pytest containers on one builder and merge
 their results into the files the single pipeline writes. The 23 gates, the 5 phase codes and the files the terminal
-observer and the qualifier read do not change.
+observer and the qualifier read do not change. Own the durations asset and the tool with which the two hosted
+pipelines run the test suite in parts.
 
 ## Ownership
 
@@ -55,6 +56,25 @@ assets of the builder, not product code: nothing under `src/` imports them.
   (not the run-specific pids, QA clone, AWS actor and container checks) and adds checks for `shards.metadata.json`;
   `shard_equality_check.py` compares a sharded `out/` with a single-process baseline `out/` and exits 1 on any
   difference.
+- 2026-11-29. `shard-durations.json` is the durations asset that the hosted pipelines plan with. It holds, for each
+  test module, the number of tests, their total seconds and the seconds of every test of at least one second, as
+  one single-process run of the whole suite measured them: test ids and seconds only. Rebuild it from the JUnit file
+  and the collection output of a complete single-process run with
+  `python scripts/ci_shard/full_ci_shard_plan.py durations --junit <full-pytest.xml> --collection-log <collection.log> --out <new file>`
+  and replace the file with the output; the command refuses an existing output file. A test that the file does not
+  know counts 0.5 s, or the mean of the other tests of its module, so a plan stays an exact cover without a rebuild.
+  Rebuild the file when the parts of a hosted run differ much in time.
+- 2026-11-29. `hosted_parts.py` (standard library, Python 3.9 compatible) is the one tool that both hosted pipeline
+  files call, with the same options. `plan` and `part` take the pipeline's module-pytest command after `--` and
+  refuse any other command. `plan` runs it with `--collect-only`, requires as many ids before the first blank line
+  as the collection counts, builds the plan with the given nonce, which is the id of the pipeline run, and writes
+  `collection.log`, `collection.metadata.json`, `shard-plan.json` and `shard-plan.sha256` into a new directory.
+  `part` checks the plan against that pin and runs the command with `-p full_ci_shard`, the four shard variables
+  and this folder appended to `PYTHONPATH`. It keeps the run's files in a private folder below the temp directory,
+  shows the output as it arrives, and copies the five report files to `<report-dir>/shards/sNN` after pytest has
+  ended, also when it failed; it exits with pytest's code. `merge` checks the plan against its pin and against the
+  number of parts that the pipeline names, runs the merge tool, exits 2 on any refusal and 1 when a part failed.
+  A refused step exits 2 with one line on standard error and writes no plan, report or merged file.
 
 ## Work Guidance
 
@@ -66,11 +86,14 @@ a new shard-induced failure becomes a plan rule (keep tests together) and not a 
 
 ```bash
 python -m pytest -q tests/test_ci_shard_plan.py tests/test_ci_shard_merge.py tests/test_ci_shard_plugin.py tests/test_ci_shard_orchestrator.py
-python -m ruff check scripts/ci_shard tests/test_ci_shard_*.py
+python -m pytest -q tests/test_ci_shard_durations.py tests/test_ci_hosted_parts.py
+python -m ruff check scripts/ci_shard tests/test_ci_shard_*.py tests/test_ci_hosted_parts.py
 ```
 
-These tests use synthetic fixtures and a fake `docker`; they prove the tools against the file formats, not a sharded
-run of the full suite. The equality of a real sharded run with the single-process run is recorded in the CI evidence.
+The first four test files use synthetic fixtures and a fake `docker`; they prove the tools against the file formats,
+not a sharded run of the full suite. The equality of a real sharded run with the single-process run is recorded in
+the CI evidence. `tests/test_ci_shard_durations.py` collects the whole suite in a child process, so it needs the
+complete test environment. `tests/test_ci_hosted_parts.py` runs the hosted tool on a small suite of its own.
 
 ## Child DOX Index
 

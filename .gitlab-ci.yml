@@ -23,18 +23,62 @@ dox:
   script:
     - python scripts/dox_lint.py . --recursive
 
-verify:
+test-plan:
   stage: verify
   tags:
     - arch:amd64
     - size:large
-  timeout: 3 hours
+  timeout: 10 minutes
   script:
     - apt-get install -y --no-install-recommends nodejs
     - uv sync --frozen --extra dev --extra security --extra cdk --extra agents --extra runtime-cpu
     - bash scripts/provision_qwen_cpu_tests.sh "$TMPDIR/qwen-cpu-tests"
     - source "$TMPDIR/qwen-cpu-tests/environment.sh"
-    - uv run --frozen --no-sync python -m pytest -q tests
+    - uv run --frozen --no-sync python scripts/ci_shard/hosted_parts.py plan --parts 8 --nonce "$CI_PIPELINE_ID" --out ci-parts -- python -m pytest -q tests
+  artifacts:
+    paths:
+      - ci-parts/
+    expire_in: 7 days
+
+test-part:
+  stage: verify
+  needs:
+    - job: test-plan
+      artifacts: true
+  parallel:
+    matrix:
+      - PART: ["0", "1", "2", "3", "4", "5", "6", "7"]
+  tags:
+    - arch:amd64
+    - size:large
+  timeout: 100 minutes
+  script:
+    - apt-get install -y --no-install-recommends nodejs
+    - uv sync --frozen --extra dev --extra security --extra cdk --extra agents --extra runtime-cpu
+    - bash scripts/provision_qwen_cpu_tests.sh "$TMPDIR/qwen-cpu-tests"
+    - source "$TMPDIR/qwen-cpu-tests/environment.sh"
+    - mv ci-parts "$TMPDIR/ci-parts"
+    - uv run --frozen --no-sync python scripts/ci_shard/hosted_parts.py part --index "$PART" --plan-dir "$TMPDIR/ci-parts" --report-dir ci-parts -- python -m pytest -q tests
+  artifacts:
+    when: always
+    paths:
+      - ci-parts/shards/
+    expire_in: 7 days
+
+verify:
+  stage: verify
+  needs:
+    - job: test-plan
+      artifacts: true
+    - job: test-part
+      artifacts: true
+  tags:
+    - arch:amd64
+    - size:large
+  timeout: 10 minutes
+  script:
+    - python scripts/ci_shard/hosted_parts.py merge --parts 8 --run-dir ci-parts
+    - uv sync --frozen --extra dev --extra security --extra cdk --extra agents --extra runtime-cpu
     - uv run --frozen --no-sync python scripts/verify_repository_governance.py --scan-tree --ref HEAD
     - uv run --frozen --no-sync ruff check src scripts infra tests
 
