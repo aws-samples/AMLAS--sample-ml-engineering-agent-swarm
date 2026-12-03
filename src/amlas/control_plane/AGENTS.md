@@ -549,7 +549,9 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   type than the recorded one makes it unreadable. The view refuses a number of input channels that
   differs from the request's. For `EnableSageMakerMetricsTimeSeries` in `AlgorithmSpecification`,
   `KmsKeyId` in `OutputDataConfig` and `RecordWrapperType` in an input channel it refuses a value
-  other than the service's default when the request does not hold that name. It refuses an
+  other than the service's default when the request does not hold that name. It drops
+  `UseReservedCapacity` false in `ResourceConfig` when the request does not hold that name and
+  leaves any other value of it in the view, as a name the run did not record. It refuses an
   `AlgorithmSpecification`, an `OutputDataConfig` or an input channel that is no mapping. For a
   recorded list of instance types it applies `_selected_instance_view`, which refuses a description
   with no selected instance unless the description shows that the job never left its waiting phase,

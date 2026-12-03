@@ -73,6 +73,10 @@ SFT_USE = "cold-original-sft"
 FINAL_TEXT = "The original paired evaluation is complete; fixture quality remains false."
 FIT_FINAL_TEXT = "The original fit pilot saved its checkpoint; fixture quality remains false."
 FIT_STATUS_USE = "cold-fit-status"
+# Rows of the CommitPack training source per original recipe of the script, and the train rows its preparation keeps
+# at least: full_v1 needs 1,000 unique training rows; fit_v1 has no corpus floor, and its fit output names 80.
+SOURCE_ROWS = {"full_v1": 2000, "fit_v1": 200}
+MINIMUM_TRAIN_ROWS = {"full_v1": 1000, "fit_v1": 80}
 # Returned by post_sft_stage when the script ends with its final text right after the SFT result.
 REPORT_NOW = object()
 ACTIONS = [
@@ -830,7 +834,8 @@ def setup(monkeypatch, directory, *, captured=None, stale_cas=False, variant=Non
             training_qwen_sft,
         ],
     )
-    training = b"".join(encoded(commitpack_row(index + 1)) for index in range(2000))
+    rows = SOURCE_ROWS[model.original_recipe_id]
+    training = b"".join(encoded(commitpack_row(index + 1)) for index in range(rows))
     case_raw, _case_records = official_case_data()
     monkeypatch.setattr(commitpack_profile, "ARTIFACT_SHA256", sha(training))
     monkeypatch.setattr(commitpack_preparation, "SOURCE_BYTES", len(training))
@@ -1119,7 +1124,8 @@ def publish_preparation(state, handle):
     )
     prepared = commitpack_preparation.build_commitpack_preparation(parsed, exclusion_policy=exclusions)
     assert prepared["status"] == "complete", "native preparation fixture must preserve genuine source replay"
-    assert prepared["report"]["counts"]["split_counts"]["train"] >= 1000
+    minimum_train = MINIMUM_TRAIN_ROWS[state.model.original_recipe_id]
+    assert prepared["report"]["counts"]["split_counts"]["train"] >= minimum_train
     files = {}
     values = {
         name + ".jsonl": b"".join(encoded(row) for row in rows) for name, rows in prepared["splits"].items()
@@ -1218,7 +1224,12 @@ async def original_precommit(state, monkeypatch):
         ),
         "accepted PRECOMMIT original SFT",
     )
-    await wait_for(state, reader, state.task_published.is_set, "successful admitted TASK publication")
+    await wait_for(
+        state,
+        reader,
+        state.task_published.is_set,  # nosemgrep: is-function-without-parentheses
+        "successful admitted TASK publication",
+    )
     agent = state.work.agents[0]
     original = next(iter(backend._sft_store._records.values()))
     assert len(backend._warm_graph()) == 7 and len(state.native.calls) == 1

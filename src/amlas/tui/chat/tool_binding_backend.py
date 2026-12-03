@@ -3370,6 +3370,7 @@ class ToolBindingBackend:
                 self._warm_closed_diagnostic = _WarmRefusalDiagnostic(
                     "native_observation", "original_unknown_budget_exhausted", "UNKNOWN"
                 )
+                _note_unsubmitted_reload(self, pending)
         if exhausted or polls == 1 or polls % _PRECOMMIT_UNKNOWN_LOG_EVERY == 0:
             _warn_normal_unknown_poll(
                 _UNKNOWN_POLL_OPERATIONS.get(pending.kind, "OTHER"),
@@ -4825,6 +4826,70 @@ _UNCONFIRMED_SFT_TEXT = (
     " If no such job exists, nothing is running. Sending the prompt again then starts a new run from the"
     " beginning. The AWS CLI command aws sagemaker describe-training-job --training-job-name {job} shows the job."
 )
+# What follows the sentence when the wait on a reload closed at the cap for unresolved observations and the reload's
+# stored record shows a create attempt with no submission, so no reload job exists (a worker was lost between the
+# two). `{reload}` and `{fine_tune}` are the fixed names of the reload job and the fine-tuning job, the only values.
+_UNSUBMITTED_RELOAD_TEXT = (
+    " The run's stored record shows a request to create the reload job {reload} and no such job;"
+    " the runtime does not send that request again, so the tuned model from the fine-tuning job {fine_tune}"
+    " was not reloaded, nothing was generated or evaluated, and the output of the fine-tuning job stays stored"
+    " under that job."
+)
+
+
+def _plain_job_name(name):
+    """A plain job name: 1 to 63 ASCII letters, digits or hyphens, starting with a letter or digit."""
+    return (
+        type(name) is str
+        and 1 <= len(name) <= 63
+        and name.isascii()
+        and name[0].isalnum()
+        and name.replace("-", "").isalnum()
+    )
+
+
+def _note_unsubmitted_reload(backend, pending):
+    """Note, for the held report of this turn, a closed wait on a reload that was never submitted.
+
+    Called only where the cap for unresolved observations closes the wait. The note is taken only for a pending
+    reload whose handle carries its stored record of operation `reload` in state `CREATE_ATTEMPTED` without a
+    submission snapshot (the snapshot is stored before the create call, so no reload job exists). It holds the
+    current `_input_cycle`, the reload job's name and the fine-tuning job's name from the reload's checkpoint.
+    Nothing is read from a store, written or logged, and the wait, its answers and its close are unchanged: an
+    error while the handle is read leaves no note and is not raised, so the caller still closes the wait as before.
+    """
+    try:
+        note = _unsubmitted_reload_note(pending)
+    except Exception:  # nosec B110 - a held report without the cause sentence; the close of the wait is unchanged
+        return
+    if note is not None:
+        backend._unsubmitted_reload = (backend._input_cycle, *note)
+
+
+def _unsubmitted_reload_note(pending):
+    """The reload job's and the fine-tuning job's names for `_note_unsubmitted_reload`, or None."""
+    handle = getattr(pending, "record", None)
+    if (
+        getattr(pending, "kind", None) != "reload"
+        or type(handle) is not JobHandle
+        or type(handle.extra) is not dict
+    ):
+        return None
+    record = handle.extra.get("campaign_reservation")
+    intent = getattr(record, "intent", None)
+    if (
+        handle.extra.get("operation") != "reload"
+        or getattr(record, "disposition", None) != "CREATE_ATTEMPTED"
+        or getattr(record, "submission_snapshot", None) is not None
+        or getattr(record, "native_job_name", None) != handle.id
+        or getattr(intent, "operation", None) != "reload"
+    ):
+        return None
+    producer = getattr(getattr(intent, "checkpoint", None), "producer_job_arn", None)
+    if type(producer) is not str:
+        return None
+    _prefix, marker, fine_tune = producer.partition(":training-job/")
+    return (handle.id, fine_tune) if marker else None
 
 
 def _save_first_sft_task(backend, context, snapshot, pending, admitted):
@@ -4853,22 +4918,29 @@ def _save_first_sft_task(backend, context, snapshot, pending, admitted):
 
 
 def _held_text(backend):
-    """The message of a held turn: the fixed sentence, and for one cause the sentences that name the job.
+    """The message of a held turn: the fixed sentence, and for two causes the sentences that name the jobs.
 
-    The sentences are added only in the turn in which the first worker's checkpoint save noted a submission
-    without a recorded outcome, and only for a plain job name. A hold of any other cause, a later turn and a
-    backend without such a note get the fixed sentence alone.
+    The first worker's checkpoint save that noted a submission without a recorded outcome (`_unconfirmed_sft`) adds
+    `_UNCONFIRMED_SFT_TEXT`. A closed wait on a reload that was never submitted (`_unsubmitted_reload`) adds
+    `_UNSUBMITTED_RELOAD_TEXT`. Each is added only in the turn whose `_input_cycle` the note holds, and only when
+    every name in it is a plain job name; a `_unconfirmed_sft` note of this turn alone decides the text, as before.
+    A hold of any other cause, a later turn and a backend without such a note get the fixed sentence alone.
     """
+    cycle = getattr(backend, "_input_cycle", None)
     noted = getattr(backend, "_unconfirmed_sft", None)
-    if type(noted) is not tuple or len(noted) != 2 or noted[0] != getattr(backend, "_input_cycle", None):
-        return _HELD_TEXT
-    name = noted[1]
+    if type(noted) is tuple and len(noted) == 2 and noted[0] == cycle:
+        if not _plain_job_name(noted[1]):
+            return _HELD_TEXT
+        return _HELD_TEXT + _UNCONFIRMED_SFT_TEXT.replace("{job}", noted[1])
+    reload = getattr(backend, "_unsubmitted_reload", None)
     if (
-        type(name) is not str
-        or not 1 <= len(name) <= 63
-        or not name.isascii()
-        or not name[0].isalnum()
-        or not name.replace("-", "").isalnum()
+        type(reload) is tuple
+        and len(reload) == 3
+        and reload[0] == cycle
+        and _plain_job_name(reload[1])
+        and _plain_job_name(reload[2])
     ):
-        return _HELD_TEXT
-    return _HELD_TEXT + _UNCONFIRMED_SFT_TEXT.replace("{job}", name)
+        return _HELD_TEXT + _UNSUBMITTED_RELOAD_TEXT.replace("{reload}", reload[1]).replace(
+            "{fine_tune}", reload[2]
+        )
+    return _HELD_TEXT

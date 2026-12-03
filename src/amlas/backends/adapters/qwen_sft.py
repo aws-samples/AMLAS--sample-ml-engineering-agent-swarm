@@ -167,8 +167,29 @@ def selected_instance_detail(selected: dict) -> str:
 
 
 def _native_request_view(desc: dict, request: dict) -> dict:
+    """A copy of a job description with only the service's own additions dropped, for comparison with the request.
+
+    ResourceConfig: the selected instance of a preference list (`_selected_instance_view`), then the service default
+    `UseReservedCapacity` false, which newer client libraries describe for requests that never held the name. That
+    name is dropped only when the described ResourceConfig and the stored one are both mappings, the stored one lacks
+    the name and the described value is the boolean False (identity, so 0 and 0.0 stay). Any other value stays in the
+    view without a raise: `status()` refuses it through the comparison with the request, and in `_other_request`
+    the comparison with the recorded request decides, as for every other value the view keeps. A recorded value is
+    compared unchanged. The rule names no request kind. The three other defaults are dropped through
+    `_omit_native_default`, only when the stored request lacks the name and only for their exact type and value; any
+    other value of those refuses.
+    """
     view = dict(desc)
-    view["ResourceConfig"] = _selected_instance_view(desc, request.get("ResourceConfig"))
+    expected = request.get("ResourceConfig")
+    resource = _selected_instance_view(desc, expected)
+    if (
+        type(resource) is dict
+        and type(expected) is dict
+        and "UseReservedCapacity" not in expected
+        and resource.get("UseReservedCapacity") is False
+    ):
+        resource = {key: value for key, value in resource.items() if key != "UseReservedCapacity"}
+    view["ResourceConfig"] = resource
     view["AlgorithmSpecification"] = _omit_native_default(
         desc.get("AlgorithmSpecification"),
         request["AlgorithmSpecification"],

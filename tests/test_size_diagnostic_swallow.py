@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import types
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,14 @@ from amlas.control_plane import normal_run_checkpoint
 from amlas.tui.chat import tool_binding_backend as binding
 
 RUN_ID = "ef" * 16
+
+
+def _case(module, name):
+    """One case, named by the module's place in the source tree, so the test id is the same on every machine and for
+    an editable and an installed package alike."""
+    path = Path(module.__file__).resolve()
+    relative = "src/" + module.__name__.replace(".", "/") + path.suffix
+    return pytest.param(path, name, id=f"{relative}-{name}")
 
 
 def functions(path, name):
@@ -37,17 +46,28 @@ def bare_pass_handlers(function):
 @pytest.mark.parametrize(
     ("path", "name"),
     [
-        (binding.__file__, "_warn_normal_sft_capture_size"),
-        (normal_run_checkpoint.__file__, "report_size"),
-        (binding.__file__, "_warn_normal_conversation_size"),
-        (binding.__file__, "_warn_normal_unknown_poll"),
-        (binding.__file__, "_warn_model_call_retry"),
+        _case(binding, "_warn_normal_sft_capture_size"),
+        _case(normal_run_checkpoint, "report_size"),
+        _case(binding, "_warn_normal_conversation_size"),
+        _case(binding, "_warn_normal_unknown_poll"),
+        _case(binding, "_warn_model_call_retry"),
     ],
 )
 def test_new_and_earlier_size_diagnostics_have_no_try_except_pass(path, name):
     found = functions(path, name)
     assert len(found) == 1, f"{name} not found once in {path}"
     assert bare_pass_handlers(found[0]) == []
+
+
+def test_case_ids_do_not_depend_on_where_the_package_is_installed():
+    """A package installed outside the checkout still gives the ids that the durations file names."""
+    installed = types.SimpleNamespace(
+        __name__="amlas.control_plane.normal_run_checkpoint",
+        __file__="/elsewhere/site-packages/amlas/control_plane/normal_run_checkpoint.py",
+    )
+    case = _case(installed, "report_size")
+    assert case.id == "src/amlas/control_plane/normal_run_checkpoint.py-report_size"
+    assert case.values == (Path(installed.__file__), "report_size")
 
 
 def test_logger_failure_still_cannot_change_the_size_report(monkeypatch):

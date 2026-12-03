@@ -1060,7 +1060,8 @@ class ChatEngine:
                 with backend._input_lock:
                     already_held = backend._input_hold
                     backend._input_hold = True
-                    # Whether an input hold was set before the first fence refusal; read only by the error end.
+                    # Whether an input hold was set before the first fence refusal; read by the held end and by the
+                    # error end.
                     # Stored under the lock: the first fence to take it is the one whose reading is kept.
                     notice_state.setdefault("fence_hold", already_held)
                 if not already_held:
@@ -1098,10 +1099,14 @@ class ChatEngine:
                 result = agent(None, invocation_state=state)
             except Exception:
                 # SDK wraps callback failures; never expose or retry its raw cause. An admission hook that held
-                # model input during this one invocation ends the run below; a fence refusal and every other
-                # failure stay the fixed closed error.
+                # model input during this one invocation ends the run below, also when a fence then refused
+                # because of that hold: its reading, kept under the lock, says a hold preceded its first
+                # refusal. A fence refusal that no hold preceded and every other failure stay the fixed closed
+                # error. Whether the run is still this worker's is decided by `held_current()` below.
                 with backend._input_lock:
-                    held = backend._input_hold and not notice_state["fence_refused"]
+                    held = backend._input_hold and (
+                        not notice_state["fence_refused"] or notice_state.get("fence_hold") is True
+                    )
                 if not held:
                     raise ValueError("normal completion invocation refused or unresolved") from None
             if not held:
@@ -1124,8 +1129,9 @@ class ChatEngine:
                 return response
 
             # Held end: the hold was clear when the invocation started, an admission hook set it inside the
-            # invocation and no fence of this function refused. The run ends with the fixed held turn, as the same
-            # hold ends a run in its first worker, and nothing is invoked again.
+            # invocation, and no fence of this function refused or the first fence that refused found the hold
+            # already set. The run ends with the fixed held turn, as the same hold ends a run in its first worker,
+            # and nothing is invoked again. A changed owner refuses in `held_current()` and keeps the closed end.
             def held_current():
                 # current() without two of its terms. The hold term is the reason for this branch. With a research
                 # binding bound, the research binding qualification refuses whenever a hold is set, so its other
@@ -4848,13 +4854,19 @@ class ChatEngine:
             line = status.summary_line
         except Exception:
             line = "connected" if connected else "not connected"
+        # Offline the health check skips S3, so S3 is shown as disabled, not as False.
+        s3_text = (
+            "S3: disabled (offline mode)"
+            if getattr(status, "s3_disabled", False)
+            else f"S3: {getattr(status, 's3_available', False)}"
+        )
         return ChatResponse(
             message=(
                 f"{icon} **AWS Health**\n\n"
                 f"  Connected: {connected}\n"
                 f"  {line}\n"
                 f"  Bedrock: {getattr(status, 'bedrock_available', False)} | "
-                f"S3: {getattr(status, 's3_available', False)}"
+                f"{s3_text}"
             ),
             action="health_shown",
             data={"connected": connected},

@@ -26,6 +26,8 @@ from pathlib import Path
 import normal_sft_cold_fixture as fixture
 import pytest
 import test_normal_sft_cold_continuation as continuation
+from model_acquisition_fixtures import ACCOUNT
+from normal_run_status_answers import run_ended
 from normal_sft_cold_fixture import (
     FINAL_TEXT,
     SFT_USE,
@@ -39,6 +41,7 @@ from normal_sft_cold_fixture import (
 )
 from test_normal_run_sft_checkpoint import wire_decode, wire_encode
 from test_normal_sft_cold_continuation import child, current_transport
+from test_normal_unconfirmed_original_report import unclear_message
 from test_normal_wake_linkage_run_row_fields import task_row as declared_task_row
 from test_runtime_connected_warm_model import close_original_worker
 from test_runtime_generation_originals import publish_generation
@@ -68,6 +71,25 @@ WORKER_WAIT_SECONDS = 600
 GENERATION_CREATED = "generation-created"
 EVALUATION_RUNNING = "evaluation-running"
 RELOAD_BEING_PREPARED = "reload-being-prepared"
+# The fixed sentence of every held report, written out by hand.
+HELD_SENTENCE = "Model input was held at the admission boundary."
+# The sentence the continuation adds after the held text of its turn, written out by hand.
+CONTINUATION_HOLD_SENTENCE = (
+    " This hold does not undo earlier actions, and any jobs already submitted may still be running."
+)
+
+
+def unsubmitted_reload_sentence(reload, fine_tune):
+    """The sentence a held report adds for a reload whose record shows a create attempt and no job, by hand."""
+    return (
+        " The run's stored record shows a request to create the reload job "
+        + reload
+        + " and no such job; the runtime does not send that request again, so the tuned model from the"
+        " fine-tuning job "
+        + fine_tune
+        + " was not reloaded, nothing was generated or evaluated, and the output of the fine-tuning job stays"
+        " stored under that job."
+    )
 
 
 class ReloadFirstModel(FullGraphModel):
@@ -489,8 +511,10 @@ def test_known_limit_first_worker_lost_while_the_reload_was_being_prepared_ends_
     reload request is answered from that record as ambiguous: after an unclear attempt the product never submits a
     reload again. The reload stays unobservable, the wait on it closes at the product's wall-clock cap for
     unresolved observations, and the run ends with the held report: the fine-tune is kept, nothing is generated or
-    evaluated. When a reload after an unclear attempt can be settled, this test becomes the recovery test (the run
-    reloads, generates, evaluates and reports).
+    evaluated. The stored report names that cause in one fixed sentence after the held sentence and before the
+    runtime recovery record, with only the reload job's and the fine-tuning job's names filled in, and the run's
+    status reads as ended. When a reload after an unclear attempt can be settled, this test becomes the recovery
+    test (the run reloads, generates, evaluates and reports).
     """
 
     async def scenario():
@@ -566,6 +590,19 @@ def test_known_limit_first_worker_lost_while_the_reload_was_being_prepared_ends_
             assert kept and kept <= job_output(answer["transport"], fine_tune), (
                 "the stored output of the fine-tuning job changed"
             )
+            # The stored report's message names the cause: one fixed sentence right after the held sentence and
+            # before the runtime recovery record, with only the two job names filled in.
+            stored_text = text_before_the_recovery_record(
+                answer["report"][0]["report"]["response"]["message"], after
+            )
+            cause = unsubmitted_reload_sentence(reload_name, fine_tune)
+            # The whole text before the record, so that no other identifier can stand in it.
+            assert stored_text == HELD_SENTENCE + cause + CONTINUATION_HOLD_SENTENCE, stored_text
+            assert stored_text.count(cause) == 1 and run_id not in stored_text
+            # The run's status reads as ended, with the action of its held report.
+            assert answer["status"] == [
+                run_ended(run_id, after["sft"]["native_job_arn"], "input_admission_held")
+            ]
             assert callback_source._normal_stream_linkage(after) == callback_source._normal_stream_linkage(
                 row
             )
@@ -585,6 +622,137 @@ def test_known_limit_first_worker_lost_while_the_reload_was_being_prepared_ends_
             await close(state)
 
     asyncio.run(scenario())
+
+
+class HeldBackend:
+    """The values the held text and the close of an unresolved wait read of a backend."""
+
+    def __init__(self, cycle):
+        self._input_cycle = cycle
+        self._warm_capture_lock = threading.Lock()
+        self._precommit_unresolved = {}
+        self._warm_closed = None
+        self._warm_closed_diagnostic = None
+
+    note = binding.ToolBindingBackend._note_precommit_unresolved
+
+
+def reload_waited(
+    reload, fine_tune, *, kind="reload", operation="reload", state="CREATE_ATTEMPTED", snapshot=None
+):
+    """A pending reload as the second worker holds it: its handle carries the stored record of its create."""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Checkpoint:
+        producer_job_arn: str
+
+    @dataclass(frozen=True)
+    class Intent:
+        operation: str
+        checkpoint: Checkpoint
+
+    @dataclass(frozen=True)
+    class Record:
+        intent: Intent
+        native_job_name: str
+        disposition: str
+        revision: int
+        submission_snapshot: object
+
+    arn = "arn:aws:sagemaker:us-west-2:" + ACCOUNT + ":training-job/"
+    record = Record(Intent(operation, Checkpoint(arn + fine_tune)), reload, state, 1, snapshot)
+    handle = binding.JobHandle(
+        reload,
+        "qwen_sft",
+        arn + reload,
+        {"operation": operation, "submission_state": "ambiguous", "campaign_reservation": record},
+    )
+    return binding._PendingOriginalProducer(
+        kind, "use-1", "sft_" + "a" * 32, None, handle, None, None, (), None, os.getpid()
+    )
+
+
+def closed_wait(monkeypatch, backend, pending):
+    """Unresolved observations of one pending until the product's wall-clock cap closes the wait."""
+    steps = itertools.count()
+    monkeypatch.setattr(
+        binding, "_precommit_unknown_clock", lambda: next(steps) * UNRESOLVED_CLOCK_STEP_SECONDS
+    )
+    with pytest.raises(binding._InputAdmissionHeldError):
+        for _poll in range(100):
+            backend.note(pending)
+    assert backend._warm_closed == "submission_unresolved"
+
+
+def test_held_report_names_a_reload_that_has_a_create_attempt_and_no_job(monkeypatch):
+    """Only a closed wait on a reload whose record shows a create attempt and no job adds the cause sentence.
+
+    Every other hold, a later turn and a job name that is not plain get the held text as before, byte for byte.
+    """
+    reload, fine_tune = "ordinary-sft-" + "1" * 40, "ordinary-sft-" + "2" * 40
+    held = binding._held_text
+    backend = HeldBackend("turn-1")
+    assert held(backend) == HELD_SENTENCE
+    closed_wait(monkeypatch, backend, reload_waited(reload, fine_tune))
+    assert held(backend) == HELD_SENTENCE + unsubmitted_reload_sentence(reload, fine_tune)
+    # A later turn of the same backend gets the fixed sentence alone.
+    backend._input_cycle = "turn-2"
+    assert held(backend) == HELD_SENTENCE
+    # The first fine-tune hold keeps its own sentences; a note of one cause does not change the other.
+    other = HeldBackend("turn-1")
+    other._unconfirmed_sft = ("turn-1", fine_tune)
+    assert held(other) == unclear_message(fine_tune)
+    # An unconfirmed-SFT note of this turn decides the text alone, also when its name is not a plain job name.
+    closed_wait(monkeypatch, other, reload_waited(reload, fine_tune))
+    assert held(other) == unclear_message(fine_tune)
+    other._unconfirmed_sft = ("turn-1", "-" + fine_tune)
+    assert held(other) == HELD_SENTENCE
+    # Any other closed wait: another operation, a reload record in another state or with a submission, a record
+    # of another operation, and names that are not plain job names.
+    for pending in (
+        *(
+            reload_waited(reload, fine_tune, kind=kind)
+            for kind in ("data", "case", "preparation", "sft", "generation", "pair")
+        ),
+        reload_waited(reload, fine_tune, kind="sft", operation="train"),
+        reload_waited(reload, fine_tune, state="AMBIGUOUS"),
+        reload_waited(reload, fine_tune, state="ACCEPTED"),
+        reload_waited(reload, fine_tune, state="RESERVED"),
+        reload_waited(reload, fine_tune, snapshot=object()),
+        reload_waited(reload, fine_tune, operation="train"),
+        *(
+            reload_waited(name, fine_tune)
+            for name in ("", "-" + reload, reload + " and more", reload + "\n", "a" * 64, "arn:aws:ordinary")
+        ),
+        *(reload_waited(reload, name) for name in ("", "-" + fine_tune, fine_tune + "/x", "b" * 64)),
+    ):
+        backend = HeldBackend("turn-1")
+        closed_wait(monkeypatch, backend, pending)
+        assert held(backend) == HELD_SENTENCE, pending
+    # A wait that has not reached its cap notes nothing.
+    backend = HeldBackend("turn-1")
+    monkeypatch.setattr(binding, "_precommit_unknown_clock", lambda: 0.0)
+    backend.note(reload_waited(reload, fine_tune))
+    assert backend._warm_closed is None and held(backend) == HELD_SENTENCE
+    # A record that cannot be read leaves the close of the wait as it was and adds nothing.
+
+    class Unreadable:
+        @property
+        def intent(self):
+            raise RuntimeError("unreadable record")
+
+        disposition, submission_snapshot, native_job_name = "CREATE_ATTEMPTED", None, reload
+
+    broken = reload_waited(reload, fine_tune)
+    broken.record.extra["campaign_reservation"] = Unreadable()
+    backend = HeldBackend("turn-1")
+    closed_wait(monkeypatch, backend, broken)
+    assert held(backend) == HELD_SENTENCE
+    # The longest plain names are shown.
+    backend = HeldBackend("turn-1")
+    closed_wait(monkeypatch, backend, reload_waited("a" * 63, "b" * 63))
+    assert held(backend) == HELD_SENTENCE + unsubmitted_reload_sentence("a" * 63, "b" * 63)
 
 
 async def run_second_worker(data, directory, read_report, variant):
@@ -659,6 +827,7 @@ async def run_second_worker(data, directory, read_report, variant):
         if ended:
             await reader
         report = await request("get_prompt_report")
+        status = await request("get_prompt_run_status") if ended else None
         before_later = facts()
         later = await request("resume_prompt_run") if ended else None
         backend = state.work.engines[-1].tool_backend if state.work.engines else None
@@ -669,6 +838,7 @@ async def run_second_worker(data, directory, read_report, variant):
             "events": events,
             "busy_resume": busy,
             "report": report,
+            "status": status,
             "later_resume": later,
             "after_later_resume": facts(),
             **before_later,

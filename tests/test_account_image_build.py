@@ -270,18 +270,64 @@ class AccountImageBuildTests(unittest.TestCase):
         self.assertIn('--host "$AMLAS_VERIFIED_DOCKER_HOST"', text)
         self.assertNotIn("ACCT=${AWS_ACCOUNT_ID:-", text)
 
-    def test_ci_runs_pinned_image_without_constructing_an_image(self):
-        text = (ROOT / ".github/workflows/public-release.yml").read_text().split("  verify:", 1)[0]
+    def _require_initializer_ci(self, workflow_text):
+        # No job before verify builds or commits an image: processing-bootstrap, test-plan and test-part.
+        self.assertIn("  verify:", workflow_text)
+        before_verify = workflow_text.split("  verify:", 1)[0]
+        self.assertNotIn(" build --platform", before_verify)
+        self.assertNotIn(" buildx build", before_verify)
+        self.assertNotIn("docker commit", before_verify)
+        # The positive checks read the initializer job processing-bootstrap alone: it ends where test-plan begins.
+        self.assertIn("\n  processing-bootstrap:\n", workflow_text)
+        self.assertIn("\n  test-plan:\n", workflow_text)
+        text = workflow_text.split("\n  processing-bootstrap:\n", 1)[1].split("\n  test-plan:\n", 1)[0]
         self.assertIn("runs-on: ubuntu-latest", text)
-        self.assertNotIn(" build --platform", text)
-        self.assertNotIn(" buildx build", text)
-        self.assertNotIn("docker commit", text)
         self.assertIn("docker run --rm --platform linux/amd64", text)
         self.assertIn("RUSTUP_HOME=/worktmp/rustup", text)
         self.assertIn("--network none", text)
         self.assertEqual(
             text.count("@sha256:ee9b9f2ebd8741e4ecf1ade08918e492d642c4e625be481bb7b7954b89e9d504"), 2
         )
+
+    def test_ci_runs_pinned_image_without_constructing_an_image(self):
+        self._require_initializer_ci((ROOT / ".github/workflows/public-release.yml").read_text())
+
+    def test_initializer_runner_change_is_noticed(self):
+        text = (ROOT / ".github/workflows/public-release.yml").read_text()
+        runner = "  processing-bootstrap:\n    runs-on: ubuntu-latest\n"
+        self.assertEqual(
+            text.count(runner), 1, "the real job must be present for the change to mean anything"
+        )
+        self._require_initializer_ci(text)
+        changed = text.replace(runner, runner.replace("ubuntu-latest", "ubuntu-24.04-arm"))
+        with self.assertRaises(AssertionError):
+            self._require_initializer_ci(changed)
+
+    def test_image_build_in_a_test_job_is_noticed(self):
+        text = (ROOT / ".github/workflows/public-release.yml").read_text()
+        self.assertEqual(
+            text.count("\n  test-part:\n"), 1, "the real job must be present for the change to mean anything"
+        )
+        self._require_initializer_ci(text)
+        before, job = text.split("\n  test-part:\n", 1)
+        self.assertIn("\n    steps:\n", job)
+        # One added run step at the start of the steps of test-part, a job after processing-bootstrap.
+        job = job.replace("\n    steps:\n", "\n    steps:\n      - run: docker buildx build .\n", 1)
+        changed = before + "\n  test-part:\n" + job
+        self.assertEqual(changed.count("      - run: docker buildx build .\n"), 1)
+        with self.assertRaises(AssertionError):
+            self._require_initializer_ci(changed)
+
+    def test_missing_job_header_after_the_initializer_is_noticed(self):
+        # Without the test-plan header the initializer section would run on into the later jobs.
+        text = (ROOT / ".github/workflows/public-release.yml").read_text()
+        self._require_initializer_ci(text)
+        for header in ("\n  test-plan:\n", "  verify:"):
+            with self.subTest(header=header.strip()):
+                self.assertEqual(text.count(header), 1, "the real header must be present")
+                changed = text.replace(header, header.replace(":", "-renamed:"), 1)
+                with self.assertRaises(AssertionError):
+                    self._require_initializer_ci(changed)
 
     def test_setup_guard_runs_before_host_prerequisite_changes(self):
         text = (ROOT / "scripts/setup.sh").read_text()

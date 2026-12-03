@@ -17,6 +17,7 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
 - `chart_view.py:ChartViewPanel` — Renders an agent-requested chart addressed to ``tab`` (and ignores others).
 - `charts.py:render_line` — Render one or more metric curves as an ASCII line chart.
 - `charts.py:render_scatter` — Render a scatter plot with a least-squares regression line and R².
+- `status_bar.py:SystemHealthWidget` — Status panel; its `@work(thread=True)` refresh calls `check_aws_health`. When the result has `s3_disabled` (offline mode) the S3 line is `⚪ S3: Disabled (offline mode)`, never `S3: Access denied` or `S3: No credentials`; online S3 lines are unchanged. [Added 2026-12-02]
 - Owned files: `__init__.py`, `active_jobs.py`, `agent_activity.py`, `agent_logs.py`, `chart_view.py`, `charts.py`, `dynamic_primary.py`, `jobs_indicator.py`, `leaderboard.py`, `observability.py`, `processes.py`, `progress.py`, `running_log.py`, `spec_viewer.py`, `status_bar.py`, `thought_ticker.py`.
 
 ## Work Guidance

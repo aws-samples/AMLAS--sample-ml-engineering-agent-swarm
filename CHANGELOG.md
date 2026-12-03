@@ -8,6 +8,30 @@ The numbers `0.01` to `0.05` were assigned afterwards. Releases `0.01` to `0.05`
 
 ## [Unreleased]
 
+## [0.17] - 2026-12-03
+
+### Added
+
+- Added five tests to `tests/test_paired_resolved_spec_binding.py` that each pin one spec check of the paired coding run on its own, without the evaluation file: the pair validator refuses resolved spec bytes bound to another digest, and generation `submit` and the pair store's `submit` each refuse a spec reference that was only bound or was resolved for another case, and a resolved reference whose case version changed.
+- Added a check to `tests/test_normal_continuation_loss_windows.py` of what a user sees when the worker that took over after fine-tuning is lost after it recorded the start of its continuation and no report is stored: `get_prompt_run_status` answers `available` with `progress.state` `continuation_invoking` and no `run_state`, `get_prompt_report` answers `unavailable`, and a later `resume_prompt_run` answers `restoring` and then `failed` and changes nothing. The subsection `Held runs and evaluation timeouts` of `README.md` now gives these answers and says to send the prompt again to start a new run.
+- Added the paragraph `Does the guardrail check the model's answer.` to the subsection `With the guardrail on` of `README.md`: the guardrail bound to each model call checks the text the model writes, the input check never sends the model's answer, and it names what each check reads and what `guardrail_assessment` holds for a final answer. `tests/test_guardrail_answer_assessment.py` checks these claims with a stub model service and requires the paragraph.
+
+### Changed
+
+- Changed `tests/normal_sft_cold_fixture.py` to build a training source of 200 rows for the `fit-only` script, with at least 80 train rows after preparation, where every script had built 2,000 rows with at least 1,000 train rows; the other scripts keep 2,000 rows and 1,000 train rows. `tests/test_normal_sft_cold_fixture_source_size.py` checks both sizes and that the preparation step admits both sources.
+- Changed `.gitlab-ci.yml` so that `test-plan`, `test-part` and `verify` share one `rules` list and run in no pipeline of the GitLab branch that mirrors GitHub `main` or of a release synchronization branch, and in every other branch and tag pipeline as before; `tests/test_hosted_test_parts_contract.py` checks those rules for each kind of branch.
+- Changed `scripts/qwen_cpu_test_metadata.py`, which fetches the five pinned model metadata files before the hosted tests, to try each file up to three times, with pauses of 1 s and 3 s, after a transport fault or an HTTP status of 408, 425, 429, 500, 502, 503 or 504, removing the file of each failed attempt; after the last attempt it raises `MetadataFetchError` with the number of attempts, and HTTP 404 and other refusals end at the first attempt.
+- Changed the held report of a run whose first worker was lost while it prepared the reload job, after the create attempt was recorded and before the job existed: after `Model input was held at the admission boundary.` the message now says that the run's stored record shows a request to create the reload job and no such job, that the runtime does not send that request again, that the tuned model was not reloaded and nothing was generated or evaluated, and that the output of the fine-tuning job stays stored under that job, naming both jobs. `README.md` quotes the new message.
+
+### Fixed
+
+- Fixed `tests/conftest.py` so that a function patched by a test and copied by an import in a module first loaded during that test no longer stays in that module, which made `tests/test_normal_model_campaign_flow.py` refuse when it ran after `tests/test_normal_fresh_task_loader_conformance.py` in one process; `tests/test_patched_import_copies.py` checks it.
+- Fixed `tests/test_model_campaign_bridge.py`, which failed 11 of its 16 tests when one of four normal-run test files ran before it in one process; the same change to `tests/conftest.py` fixed it.
+- Fixed the AWS health check in offline mode (`AMLAS_OFFLINE` or `AMLAS_BACKENDS_OFFLINE`) so that it no longer creates an S3 client or sends an S3 request: `amlas config health` shows `S3: Disabled (offline mode)`, also after `AWS Not Connected`, its `--json` output adds `"s3_disabled": true`, the `/health` chat command ends with `S3: disabled (offline mode)` and the status panel shows `S3: Disabled (offline mode)`. Online output is unchanged.
+- Fixed the reading of a fine-tuning job's description so that `UseReservedCapacity` `false` in its `ResourceConfig`, which newer AWS client libraries describe for a request that never held that name, counts as the service's default, where it would have made the run's own job read `UNKNOWN`; any other value of that name still differs from the request. `README.md` says so where it says when a description is read in full, and `tests/test_sft_view_service_defaults.py` checks it with synthetic descriptions.
+- Fixed the ids of the cases of `tests/test_size_diagnostic_swallow.py`, which held the absolute path of the checkout they ran in: each case is now named by its module's path under `src/`, so `scripts/ci_shard/shard-durations.json` lists the same ids on every machine, and `tests/test_ci_shard_durations.py` requires that file to hold no such path.
+- Fixed a resumed run in which an input hold was set and a check of the same call then refused because of that hold: while the run's record still names the invocation of the worker that took over and the other checks of the held report pass, the run ends with the held report, action `input_admission_held`, which `get_prompt_report` returns, and `get_prompt_run_status` answers `run_state` `ended` with `ended_action` `input_admission_held`, where the resume had answered `failed` and stored no report.
+
 ## [0.16] - 2026-11-29
 
 ### Changed

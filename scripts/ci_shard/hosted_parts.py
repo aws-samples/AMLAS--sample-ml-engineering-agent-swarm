@@ -8,7 +8,8 @@ arguments, so the two hosts cannot drift. Each command takes the module-pytest c
          ``shard-plan.json`` and ``shard-plan.sha256`` into a new ``--out`` directory.
   part   runs that command with the shard plugin for part ``--index`` of the pinned plan in ``--plan-dir`` and
          writes the part's report to ``--report-dir``/shards/sNN after the run has ended, also when it failed.
-  merge  merges the reports of all parts under ``--run-dir`` with the merge tool. It exits 2 when the plan or the
+  merge  merges the reports of all parts under ``--run-dir`` with the merge tool. It refuses any entry under
+         ``shards/`` other than the folders ``s00`` to ``sNN`` of the planned parts. It exits 2 when the plan or the
          merge is refused and 1 when a part failed.
 """
 
@@ -164,12 +165,26 @@ def run_part(command, plan_dir, index, report_dir, env=None, cwd=None, work_root
     return code
 
 
+def _require_planned_entries(run_dir, parts):
+    """Every entry under shards/ is the folder of a planned part: a report of another run or part is never ignored."""
+    planned = {f"s{index:02d}" for index in range(parts)}
+    shards = run_dir / "shards"
+    if not shards.is_dir():
+        return
+    for entry in sorted(shards.iterdir()):
+        if entry.name not in planned or entry.is_symlink() or not entry.is_dir():
+            raise HostedError(
+                f"shards/{entry.name} is no part of the plan, which names s00 to s{parts - 1:02d}"
+            )
+
+
 def run_merge(run_dir, parts):
     """Merge the reports of all parts; refuse a plan with another number of parts than the pipeline names."""
     run_dir = Path(run_dir)
     plan, _pin = load_pinned_plan(run_dir)
     if plan["n"] != parts:
         raise HostedError(f"the plan holds {plan['n']} parts and the pipeline names {parts}")
+    _require_planned_entries(run_dir, parts)
     try:
         result = shard_merge.merge(run_dir)
     except shard_merge.MergeError as exc:

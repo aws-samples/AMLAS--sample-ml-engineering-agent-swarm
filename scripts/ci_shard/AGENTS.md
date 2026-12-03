@@ -58,12 +58,13 @@ assets of the builder, not product code: nothing under `src/` imports them.
   difference.
 - 2026-11-29. `shard-durations.json` is the durations asset that the hosted pipelines plan with. It holds, for each
   test module, the number of tests, their total seconds and the seconds of every test of at least one second, as
-  one single-process run of the whole suite measured them: test ids and seconds only. Rebuild it from the JUnit file
-  and the collection output of a complete single-process run with
+  one single-process run of the whole suite measured them: test ids and seconds only. No test id holds a path of
+  the checkout it was measured in: a parametrized case that names a file names it relative to the repository root.
+  Rebuild it from the JUnit file and the collection output of a complete single-process run with
   `python scripts/ci_shard/full_ci_shard_plan.py durations --junit <full-pytest.xml> --collection-log <collection.log> --out <new file>`
   and replace the file with the output; the command refuses an existing output file. A test that the file does not
   know counts 0.5 s, or the mean of the other tests of its module, so a plan stays an exact cover without a rebuild.
-  Rebuild the file when the parts of a hosted run differ much in time.
+  Rebuild the file when the parts of a hosted run differ much in time. (2026-12-02)
 - 2026-11-29. `hosted_parts.py` (standard library, Python 3.9 compatible) is the one tool that both hosted pipeline
   files call, with the same options. `plan` and `part` take the pipeline's module-pytest command after `--` and
   refuse any other command. `plan` runs it with `--collect-only`, requires as many ids before the first blank line
@@ -73,8 +74,10 @@ assets of the builder, not product code: nothing under `src/` imports them.
   and this folder appended to `PYTHONPATH`. It keeps the run's files in a private folder below the temp directory,
   shows the output as it arrives, and copies the five report files to `<report-dir>/shards/sNN` after pytest has
   ended, also when it failed; it exits with pytest's code. `merge` checks the plan against its pin and against the
-  number of parts that the pipeline names, runs the merge tool, exits 2 on any refusal and 1 when a part failed.
-  A refused step exits 2 with one line on standard error and writes no plan, report or merged file.
+  number of parts that the pipeline names, refuses any folder or file under `shards/` other than the folders `s00`
+  to `s{n-1}` of the planned parts and names that entry, runs the merge tool, exits 2 on any refusal and 1 when a
+  part failed.
+  A refused step exits 2 with one line on standard error and writes no plan, report or merged file. (2026-12-02)
 
 ## Work Guidance
 

@@ -26,6 +26,8 @@ class AWSHealthStatus:
     bedrock_region: str = ""
     error: str = ""
     errors: dict[str, str] = field(default_factory=dict)
+    # Offline mode (``AMLAS_OFFLINE``/``AMLAS_BACKENDS_OFFLINE``): S3 is not checked and is shown as disabled.
+    s3_disabled: bool = False
 
     @property
     def summary_line(self) -> str:
@@ -38,6 +40,17 @@ class AWSHealthStatus:
         return " | ".join(parts)
 
 
+def _offline_mode() -> bool:
+    """Offline answer of the backend registry (``registry._running_offline``).
+
+    Imported at call time, as ``ChatEngine._aws_gate`` does, so the health check reads the
+    same flags with the same true values and a replaced predicate is honored.
+    """
+    from amlas.backends.registry import _running_offline
+
+    return _running_offline()
+
+
 def check_aws_health(settings: Settings | None = None) -> AWSHealthStatus:
     """Check AWS connectivity using boto3 standard credential chain.
 
@@ -45,6 +58,10 @@ def check_aws_health(settings: Settings | None = None) -> AWSHealthStatus:
     1. STS get_caller_identity — verifies credentials exist and are valid
     2. Bedrock client creation — verifies bedrock-runtime is accessible
     3. S3 bucket access — if a bucket is configured, verifies it exists
+
+    Offline (``AMLAS_OFFLINE``/``AMLAS_BACKENDS_OFFLINE``, read by the backend registry's
+    predicate) skips check 3: no S3 client is created, no S3 request is sent, and the
+    result carries ``s3_disabled=True`` on every return path.
 
     Args:
         settings: Settings instance (loads defaults if None)
@@ -59,6 +76,7 @@ def check_aws_health(settings: Settings | None = None) -> AWSHealthStatus:
         region=settings.aws.region,
         bedrock_region=settings.aws.effective_bedrock_region,
         profile_used=settings.aws.profile or "default chain",
+        s3_disabled=_offline_mode(),
     )
 
     try:
@@ -110,7 +128,9 @@ def check_aws_health(settings: Settings | None = None) -> AWSHealthStatus:
         status.bedrock_available = False
         status.errors["bedrock"] = str(e)
 
-    # --- 3. Check S3 ---
+    # --- 3. Check S3 (skipped offline: no client, no request) ---
+    if status.s3_disabled:
+        return status
     try:
         s3 = session.client("s3")
         # Basic S3 access test

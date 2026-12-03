@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import test_normal_sft_cold_continuation as cold_continuation
+from normal_run_status_answers import job_ended
 from normal_sft_cold_fixture import FINAL_TEXT, close, cloud_data, original_precommit, setup
 from test_normal_run_sft_checkpoint import wire_decode, wire_encode
 from test_normal_sft_cold_continuation import child, current_transport
@@ -32,6 +33,9 @@ STARTED_ROW = "row_started_by_another_process"
 MOMENT = "moment_of_the_other_start"
 BEFORE_THE_START = "before-its-start"
 AT_THE_START_WRITE = "at-its-start-write"
+# Extra DATA for a child of this file that only reads: the runtime actions it sends, in order.
+READS = "read_requests_of_a_fresh_process"
+STATUS, REPORT = "get_prompt_run_status", "get_prompt_report"
 # Upper bound for one request of such a child; a request that never ends still fails when the bound ends.
 REQUEST_WAIT_SECONDS = 600
 
@@ -99,10 +103,49 @@ def test_loss_inside_the_continuation_is_not_recovered_and_repeats_no_effect(mon
             )
             assert len(names) == len(set(names)), "a backend submission was repeated"
             assert completed(resumed) is None
+            # What a user sees while this limitation is open. The fine-tuning job has completed, the stored record
+            # shows the start of the continuation and no report: the status says so and gives no `run_state`.
+            # `report` names the pointer that holds a verified report; this row has none, so it reads `none`.
+            run_id = state.run_id
+            require("report_checkpoint_ref" not in json.loads(row), "a report was stored before the cut")
+            arn = json.loads(row)["sft"]["native_job_arn"]
+            status = job_ended(run_id, arn, "Completed", "continuation_invoking", "none")
+            require("run_state" not in status, "the expected status names an end")
+            no_report = {"event": "prompt_report", "status": "unavailable", "run_id": run_id, "found": False}
+            seen = reads_in_a_fresh_process(
+                monkeypatch, lost["transport"], tmp_path / "reads-before-the-resume"
+            )
+            assert seen["answers"] == [[status], [no_report]], seen["answers"]
+            read_and_changed_nothing(seen, lost["transport"])
+            # The later resume reaches another new worker: restoring, then failed, and it starts nothing.
+            refused_and_stored_nothing(resumed, lost["transport"], passed_the_claim=False)
+            assert resumed["loaded"] == [], "the refused resume loaded the run into a new worker"
+            assert [event for event in resumed["report"] if event.get("event") != "heartbeat"] == [no_report]
+            # After the refused resume a user still reads the same two answers.
+            again = reads_in_a_fresh_process(
+                monkeypatch, resumed["transport"], tmp_path / "reads-after-the-resume"
+            )
+            assert again["answers"] == [[status], [no_report]], again["answers"]
+            read_and_changed_nothing(again, lost["transport"])
         finally:
             await close(state)
 
     asyncio.run(scenario())
+
+
+def reads_in_a_fresh_process(monkeypatch, transport, directory, actions=(STATUS, REPORT)):
+    """A fresh process on the stored state sends the read requests and nothing else, through this file's entry."""
+    with monkeypatch.context() as patch:
+        patch.setattr(cold_continuation, "PATH", PATH)
+        return child({**transport, READS: list(actions)}, directory)
+
+
+def read_and_changed_nothing(answer, before):
+    """The reading process ran no model, created no job and left every row and every stored object as they were."""
+    assert answer["ddb_before"] == answer["ddb_after"] == before["ddb"], "a read changed a row"
+    assert stored_objects(answer["transport"]) == stored_objects(before), "a read stored an object"
+    assert answer["loaded"] == answer["invoked"] == [] and answer["model_calls"] == 0
+    assert answer["new_training"] == answer["new_processing"] == answer["stops"] == []
 
 
 def closed_events(answer):
@@ -384,9 +427,48 @@ async def beside_a_started_process(data, directory):
         monkeypatch.undo()
 
 
+async def read_in_a_fresh_process(data, directory):
+    """Entry point of a child of this file: the read requests that DATA names, in order, in a fresh worker."""
+    actions = data.pop(READS)
+    assert actions and set(actions) <= {STATUS, REPORT}, actions
+    monkeypatch = pytest.MonkeyPatch()
+    inert_runtime_setup.__wrapped__(monkeypatch)
+    state = setup(monkeypatch, directory, captured=data)
+    initial = copy.deepcopy(state.ports.items)
+    training, processing = len(state.native.calls), len(state.native.processing)
+
+    async def request(action):
+        return [
+            event
+            async for event in runtime.agent_invocation({"action": action, "run_id": data["run_id"]})
+            if event.get("event") != "heartbeat"
+        ]
+
+    try:
+        answers = [await asyncio.wait_for(request(action), REQUEST_WAIT_SECONDS) for action in actions]
+        return {
+            "pid": os.getpid(),
+            "answers": answers,
+            "loaded": state.loaded,
+            "invoked": state.invoked,
+            "new_training": state.native.calls[training:],
+            "new_processing": list(state.native.processing.values())[processing:],
+            "stops": state.native.stops,
+            "ddb_before": initial,
+            "ddb_after": copy.deepcopy(state.ports.items),
+            "model_calls": state.model.calls,
+            "transport": current_transport(state, data),
+        }
+    finally:
+        await close(state)
+        monkeypatch.undo()
+
+
 if __name__ == "__main__":
     assert sys.argv[1] == "--cold-component" and sys.argv[3] == "current"
     raw = sys.stdin.buffer.read()
     assert hashlib.sha256(raw).hexdigest() == sys.argv[4]
-    evidence = asyncio.run(beside_a_started_process(wire_decode(json.loads(raw)), Path(sys.argv[2])))
+    received = wire_decode(json.loads(raw))
+    entry = read_in_a_fresh_process if READS in received else beside_a_started_process
+    evidence = asyncio.run(entry(received, Path(sys.argv[2])))
     print(json.dumps(wire_encode(evidence), sort_keys=True, separators=(",", ":")))

@@ -27,7 +27,7 @@ def test_normal_durable_registered_reload_has_its_own_accepted_original(monkeypa
 
     assert (
         hashlib.sha256(Path(f.__file__).read_bytes()).hexdigest()
-        == "e92132b6db9fd4fcd7f5c700f2b52b8f52122171fadb2e224f426a2b93555bec"  # pragma: allowlist secret
+        == "4d534d627cb4400a68412eace26e8b2a5b505f5d084674ecd5ed8fd505ad833f"  # pragma: allowlist secret
     )
     assert (
         hashlib.sha256(Path(publisher.__file__).read_bytes()).hexdigest()

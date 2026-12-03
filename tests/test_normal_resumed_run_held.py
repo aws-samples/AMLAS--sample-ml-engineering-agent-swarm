@@ -10,13 +10,14 @@ readable afterwards; the first worker's report keeps its own pointer. A stop wit
 of the model service returned names the blocked entity in that report. A hold on a later model call, after a tool
 cycle that submitted a job, ends the same way. So does a hold that the backend's own check before a model call sets
 inside the call, with no model call: the held end is taken for every hold that a callback of the backend sets
-inside a call that raises while no fence refuses. The held end builds its response, appends the runtime recovery
+inside a call that raises while no fence refuses. The held end is also taken when a fence refuses after a hold was
+set before it and the checks of the held end pass. The held end builds its response, appends the runtime recovery
 record and qualifies again, in that order. Every check the held end keeps still fails closed: a replaced backend,
 agent, claim or snapshot, a changed system prompt, a removed approval, a changed continuation token or status in
 the run record, and a change between the two qualifications. Controls pin what stays as it was: a refusal by a
-fence of the continuation, a failure without a hold, a hold seen after the call returned, an interrupt outside
-``Exception`` raised with a hold set, a refused report retention, a request in a process without resume memory, and
-a second run in the same process.
+fence of the continuation after a changed prompt with no hold, a failure without a hold, a hold seen after the
+call returned, an interrupt outside ``Exception`` raised with a hold set, a refused report retention, a request in
+a process without resume memory, and a second run in the same process.
 
 Scripted models and strict neutral native ports only. The expectation for a stop without a trace follows the
 installed SDK, as in ``test_bedrock_guardrail_stop_without_trace.py``. The fixtures establish source behaviour, not
@@ -640,9 +641,9 @@ def hold_without_refusing(agent, backend, calls):
     calls.append("hold")
 
 
-@pytest.mark.parametrize("before_model", [drift_the_prompt, hold_without_refusing], ids=["prompt", "hold"])
+@pytest.mark.parametrize("before_model", [drift_the_prompt], ids=["prompt"])
 def test_a_fence_refusal_still_fails_closed(monkeypatch, before_model):
-    """A fence of the continuation refuses the model call: with or without a hold set before it, nothing is returned."""
+    """A fence refuses the model call after a changed prompt, with no hold before it: nothing is returned."""
     run = declared_continuation(monkeypatch, before_model=before_model)
     # The closed error by its text: the checks of the held end refuse with another ValueError.
     with pytest.raises(ValueError, match=CLOSED_ERROR):
@@ -650,6 +651,25 @@ def test_a_fence_refusal_still_fails_closed(monkeypatch, before_model):
     assert run.model.system_prompts == [], "the fence refused before the model was asked"
     assert run.backend._input_hold is True
     assert not {"held_turn", "response", "record"} & set(run.calls)
+
+
+def test_a_fence_refusal_after_a_hold_ends_with_the_held_turn(monkeypatch):
+    """A callback sets the hold before the fences without raising; the fence of that model call then refuses."""
+    run = declared_continuation(monkeypatch, before_model=hold_without_refusing)
+    response = run.engine.continue_normal_completion()
+    # After the hold: one qualification, the held turn, its response, the recovery record, one more qualification.
+    assert run.calls[run.calls.index("hold") :] == [
+        "hold",
+        "qualify",
+        "held_turn",
+        "response",
+        "record",
+        "qualify",
+    ]
+    head, heading, block = response.message.partition(RECORD_HEADING)
+    assert head == HELD_TEXT and heading and block.splitlines()[-1].startswith("Records: ")
+    assert run.model.system_prompts == [], "the fence refused before the model was asked"
+    assert run.backend._input_hold is True
 
 
 def test_a_failure_without_a_hold_fails_as_before(monkeypatch):

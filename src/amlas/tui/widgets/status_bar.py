@@ -59,7 +59,10 @@ class SystemHealthWidget(Static):
             lines.append("  🟡 Bedrock: No credentials")
 
         # S3
-        if status.aws_connected and status.s3_available:
+        if status.s3_disabled:
+            # Offline: no S3 check ran; neither a credential nor an access verdict applies.
+            lines.append("  ⚪ S3: Disabled (offline mode)")
+        elif status.aws_connected and status.s3_available:
             if settings.aws.s3_bucket:
                 if status.s3_bucket_accessible:
                     lines.append(f"  🟢 S3: {settings.aws.s3_bucket}")

@@ -233,6 +233,9 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   acceptance still require fresh deployed evidence.
 
 - Free-form chat uses the tool-bound agent; deterministic slash commands keep their own handler paths.
+- `/health` (`ChatEngine._cmd_health`) ends its message with `S3: disabled (offline mode)` when
+  `check_aws_health` reports `s3_disabled`, and with `S3: <s3_available>` otherwise. It does not gate on the
+  offline flag itself; `_aws_gate` still gates `/upload`, `/download` and `/lake`. [Added 2026-12-02]
 - Hub metadata inspection is read-only; pinned acquisition is state-changing and
   retains its provider/lineage boundary in tool results.
 - `inspect_acquired_dataset` is managed state-changing inspection; its poll tool
@@ -969,29 +972,39 @@ durable record of a recovery. Regression: `tests/test_recovery_notice.py`.
   same package at WARNING reached it 178 times). Neither line holds a term that the readback collects as a warning.
   Regression: `tests/test_recovery_report_record.py`.
 
-### Held end of the continuation (added 2026-11-23)
+### Held end of the continuation (added 2026-11-23; changed 2026-12-02)
 
 `ChatEngine.continue_normal_completion` makes one `agent(None, ...)` call. It ends the run with the fixed held turn only
-if that call raises, an admission hook sets the input hold inside the call, and no fence refuses. `current()` runs just
-before the call and refuses a hold, so a hold seen after the call was set inside it. `fence` marks a refusal in
-`notice_state["fence_refused"]`. A fence refusal and a failure without a hold keep the closed error
-`normal completion invocation refused or unresolved`. A `BaseException` outside the `Exception` class passes through as
-before. The function makes no second call. Why: before this end existed, the invocation raised when a guardrail stopped
-a model call of the replacement worker and the product held the changed history. The resume answered `resume_state`
-`failed`, no report described the stop, and every later resume failed.
+if that call raises and a callback sets the input hold inside the call, and either no fence refuses or the first
+fence that refused found the hold already set. `current()` runs just before the call and refuses a hold, so a hold
+seen after the call was set inside it. `fence` marks a refusal in `notice_state["fence_refused"]` and stores, under
+the backend's input lock, whether the hold was set before its first refusal in `notice_state["fence_hold"]`; the
+call's handler reads both under the same lock. A fence refusal that no hold preceded and a failure without a hold
+keep the closed error `normal completion invocation refused or unresolved`. A `BaseException` outside the
+`Exception` class passes through as before. The function makes no second call. Why: before this end existed, the
+invocation raised when a guardrail stopped a model call of the replacement worker and the product held the changed
+history. The resume answered `resume_state` `failed`, no report described the stop, and every later resume failed.
 
-The held end applies to every hold that a backend callback sets inside a call that raises if no fence refuses.
-The cause of the hold plays no part. One cause is a guardrail stop that changes the admitted history. Another
-cause is the backend check before a model call. That check is the `require_input_open` callback in `build_agent`
-in `tool_binding_backend.py`. The callback is registered when the `Agent` is built. It runs before `fence`.
-The callback can refuse the research binding qualification when the warm state closes inside the call. On that
-refusal, it sets the hold and raises. No fence runs. The model call that the check guards does not run. The run
-ends with the held report. The hold line is
-`AMLAS_INPUT_HOLD phase=before_model_qualification reason=callback_refused`. Without the held end, that resume
-answers `failed`. The first worker returns the same held turn for that refusal in `_chat_with_tools_once`. A hold
-seen after a normal return does not lead to the held end. `current()` refuses it with
-`normal continuation lifetime or admission changed`. `tests/test_normal_resumed_run_held.py` has one control per
-condition. It covers the backend refusal in a full run.
+The held end applies to every hold that a backend callback sets inside a call that raises if no fence refuses or
+the hold preceded the fence's first refusal. The cause of the hold plays no part. One cause is a guardrail stop that
+changes the admitted history. Another cause is the backend check before a model call. That check is the
+`require_input_open` callback in `build_agent` in `tool_binding_backend.py`. The callback is registered when the
+`Agent` is built. It runs before `fence`. The callback can refuse the research binding qualification when the warm
+state closes inside the call. On that refusal, it sets the hold and raises. No fence runs. The model call that the
+check guards does not run. The run ends with the held report. The hold line is
+`AMLAS_INPUT_HOLD phase=before_model_qualification reason=callback_refused`. A third cause is the `before_tool`
+check of `build_agent`, which also runs before `fence`: when the SFT capture refuses, it sets the hold, logs
+`AMLAS_INPUT_HOLD phase=sft_capture reason=callback_refused` and cancels the tool without raising. The fence of the
+same `BeforeToolCallEvent` then refuses because of the hold, with `fence_hold` True, and the run ends with the held
+report. The same holds for a callback that sets the hold before the fence of a model call. A hold is no change of
+owner: `held_current()` still checks the lifetime identities, the notice and the durable completion qualification,
+so a run record that names another worker's invocation, a removed approval or a replaced claim or snapshot keeps the
+closed `failed` end with no report. Without the held end, that resume answers `failed`. The first
+worker returns the same held turn for that refusal in `_chat_with_tools_once`. A hold seen after a normal return does
+not lead to the held end. `current()` refuses it with `normal continuation lifetime or admission changed`.
+`tests/test_normal_resumed_run_held.py` has one control per condition. It covers the backend refusal in a full run.
+`tests/test_normal_resumed_run_error_end.py` covers the fence refusal after a hold of a model call and of the
+before-tool check, and the same sequence with another worker's invocation in the record.
 
 The held end runs `held_current()` twice. The first pass runs before `backend._input_hold_turn` builds the held turn.
 The second runs after `append_recovery_report` adds the runtime recovery record. `held_current()` uses the checks in
@@ -1038,8 +1051,9 @@ on the backend as `_unconfirmed_sft`. The caller holds the turn on any refusal, 
 `_input_hold_turn` takes its message from `_held_text(backend)`. `_held_text` returns the fixed sentence
 `_HELD_TEXT`. It appends `_UNCONFIRMED_SFT_TEXT` with the job name only when the note belongs to the current turn
 (the same `_input_cycle`) and the name is a plain job name: 1 to 63 ASCII letters, digits or hyphens, starting with
-a letter or digit. A hold of any other cause, a later turn of the same backend and a backend without the note get
-the fixed sentence alone, byte for byte as before. The message of this one case:
+a letter or digit (`_plain_job_name`). A second note selects `_UNSUBMITTED_RELOAD_TEXT` in the same way (see "Held
+report of a reload that was never submitted" below). A hold of any other cause, a later turn of the same backend
+and a backend without a note get the fixed sentence alone, byte for byte as before. The message of this one case:
 
 `Model input was held at the admission boundary. The run's stored record has no outcome for the request to start
 the SFT training job <job>. The record does not show whether the job was started. The runtime sends no request to
@@ -1067,7 +1081,34 @@ the end of the module, so no earlier line changed its number. Why: the report of
 and no job, while the run is taken over once the job has completed. See
 `tests/test_normal_unconfirmed_original_report.py` for the tests.
 
-### Error end of the continuation (added 2026-11-27)
+### Held report of a reload that was never submitted (added 2026-12-02)
+
+A worker that continues a run from the stored fine-tune state can find the reload's stored record in state
+`CREATE_ATTEMPTED` without a submission snapshot: the worker before it was lost after it marked the attempt and
+before it stored the snapshot, which `_stage_create` in `backends/adapters/qwen_sft.py` stores before the create
+call, so no reload job exists. The reload request is answered `ambiguous` from that record and is never sent again,
+every observation is `UNKNOWN`, and `_note_precommit_unresolved` closes the wait at
+`_PRECOMMIT_UNKNOWN_WALL_CLOCK_SECONDS` as before. Where it closes the wait it now also calls
+`_note_unsubmitted_reload(backend, pending)`. For a pending of kind `reload` whose `JobHandle` carries that record
+(`campaign_reservation` with operation `reload`, disposition `CREATE_ATTEMPTED`, no `submission_snapshot`, the
+handle's own name) the function stores `(backend._input_cycle, reload job name, fine-tuning job name)` as
+`_unsubmitted_reload`; the fine-tuning job's name is the part after `:training-job/` of the checkpoint's
+`producer_job_arn`. `_held_text` appends `_UNSUBMITTED_RELOAD_TEXT` only for a note of the current turn whose two
+names are plain job names; a `_unconfirmed_sft` note of the same turn is read first and alone decides the text, as
+before. The message of this case:
+
+`Model input was held at the admission boundary. The run's stored record shows a request to create the reload job
+<reload> and no such job; the runtime does not send that request again, so the tuned model from the fine-tuning job
+<fine-tune> was not reloaded, nothing was generated or evaluated, and the output of the fine-tuning job stays stored
+under that job.`
+
+The two job names are the only values. The wait, its cap, its observations and log lines, the `ambiguous` answer,
+the response action `input_admission_held` and every other held text are unchanged; nothing is read, written or
+logged for the note, and an error while the handle is read leaves no note and is not raised, so the wait still
+closes as before. A continuation's held turn then gets the sentence that `engine.py` appends and the runtime
+recovery record, as before. See `tests/test_normal_first_worker_loss_after_result.py` for the tests.
+
+### Error end of the continuation (added 2026-11-27; changed 2026-12-02)
 
 `continue_normal_completion` returns and raises as before. When it raises, its closing handler keeps the facts of
 the invocation on the engine, as `_normal_completion_ended`, if three things hold. The error is an `Exception`.
@@ -1080,9 +1121,11 @@ holds once the notice is applied. The function clears `_normal_completion_ended`
 are always those of the call that just ended.
 
 Nothing is kept for an error before the start write, for a hold set inside the call (also when a check of the held
-end refuses), for a hold seen after the call returned, for a fence refusal after a hold, for an interrupt outside
+end refuses), for a hold seen after the call returned, for a fence refusal after a hold (it takes the held end, or
+the closed error when a check of the held end refuses), for an interrupt outside
 `Exception` and for a returned response. A later call on the same engine drops what an earlier call kept. A fence
-refusal and a failure without a hold keep the closed error `normal completion invocation refused or unresolved`.
+refusal that no hold preceded and a failure without a hold keep the closed error
+`normal completion invocation refused or unresolved`.
 The held end and its checks stay as they are, and the normal path keeps its order.
 
 `ChatEngine.end_started_normal_completion(respond)` takes the end from the kept facts. It sits between

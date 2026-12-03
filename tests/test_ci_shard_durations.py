@@ -70,6 +70,43 @@ def test_the_committed_durations_plan_this_tree_into_eight_full_parts(tmp_path):
     )
 
 
+# Absolute paths that are named test data in a test id, the same on every machine; every other absolute path is
+# refused.
+NAMED_TEST_DATA_PATHS = ("/etc/passwd",)
+
+
+def _checkout_paths(name):
+    """The absolute paths in a test name that are not named test data, such as one machine's checkout path."""
+    return [
+        found for found in re.findall(r"(?<![\w.])/[^\[\]\s,]*", name) if found not in NAMED_TEST_DATA_PATHS
+    ]
+
+
+def test_the_durations_file_holds_no_checkout_path():
+    """A test id that holds the path of one machine's checkout gets another id on every other machine."""
+    checkout_id = "test_x[/work/src/amlas/control_plane/a.py-name]"
+    assert _checkout_paths(checkout_id) == ["/work/src/amlas/control_plane/a.py-name"]
+    assert _checkout_paths("test_x[src/amlas/control_plane/a.py-name]") == []
+    assert _checkout_paths("test_x[/etc/passwd]") == [], (
+        "a path that is test data and no checkout path stays allowed"
+    )
+    root_file = "test_x[/work/amlas/pyproject.toml]"
+    assert _checkout_paths(root_file) == ["/work/amlas/pyproject.toml"], (
+        "a root-level file of a checkout is a checkout path"
+    )
+    assert _checkout_paths("test_x[/work/amlas]") == ["/work/amlas"], (
+        "the checkout root itself is a checkout path"
+    )
+    asset = json.loads(DURATIONS.read_bytes())
+    held = [
+        f"{module}::{name}"
+        for module, entry in asset["modules"].items()
+        for name in entry["tests"]
+        if _checkout_paths(name)
+    ]
+    assert held == [], f"test ids with a checkout path: {held}"
+
+
 def test_the_durations_file_holds_test_ids_and_seconds_only():
     asset = json.loads(DURATIONS.read_bytes())
     assert sorted(asset) == ["collected", "detail_seconds", "modules", "schema", "source_junit_sha256"]

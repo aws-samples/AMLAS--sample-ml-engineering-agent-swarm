@@ -83,6 +83,14 @@ by shell setup, CDK stacks, runtime discovery, and managed-job callers.
   `ToolBindingBackend.stands_in_for_an_answer` reads the message of a stored report with the same constant.
   Change the opening only in that definition.
 
+- [Added 2026-12-02] `health.py:check_aws_health` reads offline mode only through
+  `amlas.backends.registry._running_offline`, imported at call time (`AMLAS_OFFLINE`/`AMLAS_BACKENDS_OFFLINE`,
+  true for `1`, `true`, `yes` after strip and lower-case). Offline it creates no S3 client and sends no
+  `ListBuckets` or `HeadBucket`; `AWSHealthStatus.s3_disabled` is `True` on every return path, also when STS
+  fails, and `s3_available`/`s3_bucket_accessible` stay `False`. STS and the Bedrock client check run in both
+  modes. Online the calls and fields are unchanged and `s3_disabled` is `False`. Renderers show S3 as disabled
+  when `s3_disabled` is set and otherwise keep their online lines. Pinned by `tests/test_offline_health.py`.
+
 ## Work Guidance
 
 Read the repository instructions first. Preserve the default `amlas` regressions

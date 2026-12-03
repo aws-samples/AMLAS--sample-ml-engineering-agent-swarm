@@ -585,7 +585,7 @@ worker was lost and whose request created no job still has no report (no complet
 nothing to end), and a job whose tags alone differ ends nothing. Regression:
 `tests/test_normal_unconfirmed_original_report.py`.
 
-Error end of a resumed run (added 2026-11-27): when the continuation of a replacement worker raises an
+Error end of a resumed run (added 2026-11-27; changed 2026-12-02): when the continuation of a replacement worker raises an
 `Exception`, `_resume_normal_prompt_body` writes the same final warning and builds the same closed `failed` event
 as before (stage `continuation`, reviewed category). It then passes the engine and `failed["diagnostic"]` to
 `_continuation_error_end`. The body returns the `failed` event if that helper gives None, and also if it gives a
@@ -631,7 +631,8 @@ after the start write, one `AMLAS_INPUT_HOLD` line of the closing handler or of 
 continuation failed; a stored report can now follow it. Limits: a start write whose outcome is unknown, an
 interrupt outside `Exception`, a final report that cannot be stored, and a session that ends or a worker that dies
 after the start write still leave no report. An input hold set inside the invocation leaves none either when a
-fence refuses after the hold, when a check of the held end refuses or when the hold is first seen after the call
+fence refuses after the hold and the run's record no longer names this worker's invocation (a fence refusal after a
+hold otherwise takes the held end), when a check of the held end refuses or when the hold is first seen after the call
 returned. Nor does an error end whose own checks refuse, for a transient class on each of the at most three tries.
 Why: such a run had cost a fine-tuning job and hours of work, the resume answered `failed`, every later
 resume was refused, and the user had no report, no reason and no pointer to the job's output. Regression:

@@ -79,7 +79,7 @@ def health(as_json: bool) -> None:
     Uses boto3 standard credential chain to verify:
     - AWS credentials (STS get_caller_identity)
     - Bedrock runtime access
-    - S3 bucket access (if configured)
+    - S3 bucket access (if configured; shown as disabled in offline mode)
     """
     from amlas.config.health import check_aws_health
     from amlas.config.settings import Settings
@@ -103,10 +103,14 @@ def health(as_json: bool) -> None:
             "error": status.error,
             "errors": status.errors,
         }
+        if status.s3_disabled:
+            # Offline only, so the online key set stays as it was.
+            result["s3_disabled"] = True
         console.print_json(json.dumps(result))
         return
 
     console.print("\n[bold]AWS Health Check[/bold]\n")
+    s3_disabled_line = "  [dim]-[/dim] S3: Disabled (offline mode)"
 
     # AWS Credentials
     if status.aws_connected:
@@ -117,6 +121,8 @@ def health(as_json: bool) -> None:
         console.print(f"    ARN:     [dim]{status.arn}[/dim]")
     else:
         console.print(f"  [red]✗[/red] AWS Not Connected: {status.error}")
+        if status.s3_disabled:
+            console.print(s3_disabled_line)
         console.print("\n  [dim]Tip: Set AWS_PROFILE env var or configure ~/.aws/credentials[/dim]")
         return
 
@@ -130,7 +136,9 @@ def health(as_json: bool) -> None:
         console.print(f"  [red]✗[/red] Bedrock: {err}")
 
     # S3
-    if status.s3_available:
+    if status.s3_disabled:
+        console.print(s3_disabled_line)
+    elif status.s3_available:
         if settings.aws.s3_bucket:
             if status.s3_bucket_accessible:
                 console.print(f"  [green]✓[/green] S3 Bucket: {settings.aws.s3_bucket}")

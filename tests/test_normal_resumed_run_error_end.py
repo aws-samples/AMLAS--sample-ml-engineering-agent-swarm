@@ -36,7 +36,9 @@ system prompt, a removed approval, a changed continuation token and a refused qu
 ``failed`` answer and no report. Controls pin what stays as it was: an error before the invocation started and an
 error of the restore store nothing and leave the run resumable, a restore that the input check held is held and not
 ended, a transient model error and a transient restore error are retried, a hold inside the invocation and a failed
-held end never take the error end, a fence refusal after a hold, a worker that loses the start write to another
+held end never take the error end, a fence refusal after a hold, of a model call or of the backend's before-tool
+check, ends with the held report while the run record still names this worker's invocation and stores none when it
+names another, a worker that loses the start write to another
 worker and a second worker that is refused at the claim store no report, a refused report retention is not
 completed, and the report of a fine-tuning job that ended ``Failed`` or ``Stopped`` keeps its content.
 
@@ -740,30 +742,221 @@ def other_worker_started(record):
     continuation["invocation_token"] = OTHER_TOKEN
 
 
-def test_a_fence_refusal_after_a_hold_stores_no_report_through_the_runtime_entry(
-    monkeypatch, tmp_path, caplog
-):
-    """A callback sets the input hold before the fence of the first model call; the fence then refuses."""
+SFT_CAPTURE_HOLD_LINE = "AMLAS_INPUT_HOLD phase=sft_capture reason=callback_refused"
+
+
+def hold_before_a_fence(monkeypatch, call, *, then=None):
+    """Set the input hold in the take-over right before a fence of the continuation, and record every fence.
+
+    With ``call`` ``"model"`` a callback registered before the fences sets the hold at each model call without
+    raising. With ``call`` ``"tool"`` the backend's own before-tool check holds: the SFT capture that it calls
+    raises at the first tool call of the take-over, so the check sets the hold and cancels the tool. ``then()``
+    runs at the hold, before the fence of the same event. Each fence is recorded as the class of its event,
+    whether the hold was set when it ran, and whether it refused. Returns what the patches saw.
+    """
     continuation = ChatEngine.continue_normal_completion
-    held_now = []
+    capture = ToolBindingBackend._capture_normal_sft_call
+    seen = SimpleNamespace(armed=False, held=[], fences=[])
+
+    def capture_or_refuse(self, event, **kwargs):
+        if seen.armed and not seen.held:
+            seen.held.append(type(event).__name__)
+            if then is not None:
+                then()
+            raise ValueError("declared refusal of the SFT capture")
+        return capture(self, event, **kwargs)
 
     def continue_with_a_hold_before_the_fence(self):
-        backend = self.tool_backend
+        backend, hooks = self.tool_backend, self._normal_agent.hooks
+        add = hooks.add_callback
 
-        def hold(event):
-            with backend._input_lock:
-                backend._input_hold = True
-            held_now.append(True)
+        def recorded(fence):
+            def fence_of_the_continuation(event):
+                hold = backend._input_hold
+                try:
+                    fence(event)
+                except BaseException:
+                    seen.fences.append((type(event).__name__, hold, "refused"))
+                    raise
+                seen.fences.append((type(event).__name__, hold, "passed"))
 
-        # Registered before the fences of the continuation: the hold precedes the fence of the first model call.
-        self._normal_agent.hooks.add_callback(BeforeModelCallEvent, hold)
+            return fence_of_the_continuation
+
+        def add_recording_the_fences(event_type, callback, **kwargs):
+            if getattr(callback, "__name__", None) == "fence":
+                callback = recorded(callback)
+            return add(event_type, callback, **kwargs)
+
+        if call == "model":
+
+            def hold(event):
+                with backend._input_lock:
+                    backend._input_hold = True
+                seen.held.append(type(event).__name__)
+                if then is not None:
+                    then()
+
+            # Registered before the fences of the continuation: the hold precedes the fence of the first model call.
+            add(BeforeModelCallEvent, hold)
+        else:
+            seen.armed = True
+        monkeypatch.setattr(hooks, "add_callback", add_recording_the_fences)
         return continuation(self)
 
     monkeypatch.setattr(ChatEngine, "continue_normal_completion", continue_with_a_hold_before_the_fence)
-    run = taken_over(monkeypatch, tmp_path, caplog, fail_at=())
-    # The hold was set before the fence refused: the model was never asked and the run takes no error end.
-    assert held_now == [True] and run.calls == 0
+    monkeypatch.setattr(ToolBindingBackend, "_capture_normal_sft_call", capture_or_refuse)
+    return seen
+
+
+# The fences that ran in each variant: (event class, hold set when the fence ran, outcome).
+FENCES_OF = {
+    "model": [("BeforeModelCallEvent", True, "refused")],
+    "tool": [("BeforeModelCallEvent", False, "passed"), ("BeforeToolCallEvent", True, "refused")],
+}
+
+
+def assert_reached_the_hold_before_the_fence(run, seen, call):
+    """The hold was set at the first call of its kind, and the fence of that same event refused."""
+    assert seen.held == ["BeforeModelCallEvent" if call == "model" else "BeforeToolCallEvent"]
+    assert seen.fences == FENCES_OF[call]
+    # No model call after the hold: the model-call variant was held before its first call, the tool-call
+    # variant after the one call that chose the tool.
+    assert run.calls == (0 if call == "model" else 1)
+
+
+async def status_then_resume(state, seen):
+    """A status and a resume request of the same process after the run ended."""
+    before = effects(state, seen)
+    status = await held.requested({"action": "get_prompt_run_status", "run_id": state.run_id})
+    again = await held.requested(seen.resume_request)
+    return SimpleNamespace(status=status, again=again, started_nothing=effects(state, seen) == before)
+
+
+def assert_held_report(run, hold_lines):
+    """The resume request ends with the held report of the resumed run, and the run has ended with it."""
+    assert held.shape(run.resume) == [
+        ("resume_state", "restoring"),
+        ("run_started", None),
+        ("run_completed", None),
+    ]
+    terminal = run.resume[-1]
+    assert terminal["status"] == "response_received" and terminal["worker_finished"] is True
+    response = terminal["response"]
+    assert response["action"] == "input_admission_held"
+    head, heading, block = response["message"].partition(held.RECORD_HEADING)
+    # The fixed held message with the sentence about earlier actions, then the runtime recovery record.
+    assert head == held.HELD_TEXT
+    assert heading and block.splitlines()[-1].startswith("Records: ")
+    assert response["data"]["tools_used"] == []
+    assert [line for line in run.lines if line.startswith("AMLAS_INPUT_HOLD")] == hold_lines
+    # The restore is not reported as failed.
+    assert [line.split(" ", 1)[0] for line in run.lines if line.startswith("normal_restore")] == [
+        "normal_restore_completed"
+    ]
+    # The report is stored as the report of the resumed run, beside the first worker's report, and is what a
+    # report request returns.
+    assert type(run.record.get(RESUMED_POINTER)) is dict
+    assert type(run.first_report) is dict and run.record["report_checkpoint_ref"] == run.first_report
+    assert run.report_after == [
+        {
+            "event": "prompt_report",
+            "status": "available",
+            "run_id": run.state.run_id,
+            "found": True,
+            "report": terminal,
+        }
+    ]
+    # The status says that the run has ended with the held report, a later resume of the same process answers
+    # completed, and nothing was submitted again.
+    assert run.after.status == [
+        run_ended(run.state.run_id, run.record["sft"]["native_job_arn"], "input_admission_held")
+    ]
+    assert run.after.again == [{"event": "resume_state", "state": "completed", "run_id": run.state.run_id}]
+    assert run.new_training == run.new_processing == 0
+    assert run.after.started_nothing
+    return terminal
+
+
+def test_a_fence_refusal_after_a_hold_of_a_model_call_ends_the_run_with_the_held_report(
+    monkeypatch, tmp_path, caplog
+):
+    """A callback sets the input hold before the fence of the first model call; the fence then refuses."""
+    seen = hold_before_a_fence(monkeypatch, "model")
+    run = taken_over(monkeypatch, tmp_path, caplog, fail_at=(), after=status_then_resume)
+    assert_reached_the_hold_before_the_fence(run, seen, "model")
+    # The hold was set before the fence refused and the run record still names this worker's invocation.
+    # The callback of the test logs no hold line, and the fence logs none for a hold that was already set.
+    assert_held_report(run, [])
+
+
+def test_a_fence_refusal_after_a_hold_of_the_before_tool_check_ends_the_run_with_the_held_report(
+    monkeypatch, tmp_path, caplog
+):
+    """The backend's before-tool check sets the hold and cancels the tool; the fence of that event refuses."""
+    seen = hold_before_a_fence(monkeypatch, "tool")
+    run = taken_over(monkeypatch, tmp_path, caplog, fail_at=(), after=status_then_resume)
+    assert_reached_the_hold_before_the_fence(run, seen, "tool")
+    assert_held_report(run, [SFT_CAPTURE_HOLD_LINE])
+
+
+@pytest.mark.parametrize("call", ["model", "tool"])
+def test_a_fence_refusal_after_a_hold_while_the_record_names_another_invocation_stores_no_report(
+    monkeypatch, tmp_path, caplog, call
+):
+    """The same hold and fence refusal, while another worker's start write replaced this worker's invocation."""
+    box = {}
+    seen = hold_before_a_fence(
+        monkeypatch, call, then=lambda: held.rewrite_record(box["state"], other_worker_started)
+    )
+    run = taken_over(
+        monkeypatch, tmp_path, caplog, fail_at=(), prepare=lambda state, seen: box.update(state=state)
+    )
+    assert_reached_the_hold_before_the_fence(run, seen, call)
+    # The run record names the other worker's invocation, so the held end refuses and nothing is stored.
     assert_failed_without_a_report(run)
+    assert run.record["continuation"]["invocation_token"] == OTHER_TOKEN
+
+
+@pytest.mark.parametrize("record", ["this", "another"])
+def test_a_fence_refusal_after_a_hold_and_a_changed_research_binding_term_ends_as_the_record_says(
+    monkeypatch, tmp_path, caplog, record
+):
+    """The hold is set before the fence of the first model call, the warm state closes with it, the fence refuses.
+
+    The closed warm state is a term of the research binding qualification. The fence refuses on the hold term of
+    its check first, and the research binding qualification also refuses on the hold first, so the changed term
+    adds no refusal of its own. The run record decides the end: the held report while it names this worker's
+    invocation, ``failed`` and no report when another worker's start replaced it.
+    """
+    box, premise = {}, {}
+
+    def close_the_warm_state_with_the_hold():
+        backend = box["state"].work.engines[-1].tool_backend
+        with backend._warm_capture_lock:
+            backend._warm_closed = "refused"
+        premise.update(
+            research_binding=backend._research_binding is not None, warm_closed=backend._warm_closed
+        )
+        if record == "another":
+            held.rewrite_record(box["state"], other_worker_started)
+
+    seen = hold_before_a_fence(monkeypatch, "model", then=close_the_warm_state_with_the_hold)
+    run = taken_over(
+        monkeypatch,
+        tmp_path,
+        caplog,
+        fail_at=(),
+        prepare=lambda state, seen: box.update(state=state),
+        after=status_then_resume if record == "this" else None,
+    )
+    # The premise of the case: a bound research binding whose warm state closed at the hold.
+    assert premise == {"research_binding": True, "warm_closed": "refused"}
+    assert_reached_the_hold_before_the_fence(run, seen, "model")
+    if record == "this":
+        assert_held_report(run, [])
+    else:
+        assert_failed_without_a_report(run)
+        assert run.record["continuation"]["invocation_token"] == OTHER_TOKEN
 
 
 def test_a_worker_that_loses_the_start_write_stores_no_report(monkeypatch, tmp_path, caplog):
@@ -1620,7 +1813,7 @@ def no_error_end_cases():
         ("held_end", {"admission": held.hold_the_answer}, None),
         ("failed_held_end", {"admission": "hold_and_refuse_the_held_end"}, ValueError),
         ("hold_seen_after_the_return", {"admission": held.hold_without_failing}, ValueError),
-        ("fence_refusal_after_a_hold", {"before_model": held.hold_without_refusing}, ValueError),
+        ("fence_refusal_after_a_hold", {"before_model": held.hold_without_refusing}, None),
         ("interrupt", {"admission": interrupt_the_answer}, held.WorkerInterrupt),
         ("refused_before_the_start", {"start": "refused"}, ValueError),
     ]

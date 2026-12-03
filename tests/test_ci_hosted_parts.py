@@ -385,6 +385,27 @@ def _changed_plan(checkout, run_dir):
         handle.write(b"\n")
 
 
+def _entry_beyond_the_planned_parts(checkout, run_dir):
+    shutil.copytree(_part_dir(run_dir, 1), _part_dir(run_dir, 2))
+
+
+def _stray_file_under_shards(checkout, run_dir):
+    (run_dir / "shards" / "notes.txt").write_text("not a part\n")
+
+
+def _planned_name_as_a_symlink(checkout, run_dir):
+    # The planned folder s01 becomes a link to a copy of itself outside shards/: the bytes are the same.
+    copy = run_dir / "s01-copy"
+    shutil.copytree(_part_dir(run_dir, 1), copy)
+    shutil.rmtree(_part_dir(run_dir, 1))
+    _part_dir(run_dir, 1).symlink_to(copy, target_is_directory=True)
+
+
+def _planned_name_as_a_file(checkout, run_dir):
+    shutil.rmtree(_part_dir(run_dir, 1))
+    _part_dir(run_dir, 1).write_text("not a part folder\n")
+
+
 @pytest.mark.parametrize(
     ("change", "parts", "words"),
     [
@@ -401,6 +422,30 @@ def _changed_plan(checkout, run_dir):
             _id_that_did_not_run, 2, "missing: 1 planned ids were not executed", id="an-id-that-did-not-run"
         ),
         pytest.param(_changed_plan, 2, "pinned sha256", id="a-plan-that-differs-from-its-pin"),
+        pytest.param(
+            _entry_beyond_the_planned_parts,
+            2,
+            "shards/s02 is no part of the plan",
+            id="entry-beyond-the-planned-parts",
+        ),
+        pytest.param(
+            _stray_file_under_shards,
+            2,
+            "shards/notes.txt is no part of the plan",
+            id="stray-file-under-shards",
+        ),
+        pytest.param(
+            _planned_name_as_a_symlink,
+            2,
+            "shards/s01 is no part of the plan",
+            id="planned-name-as-a-symlink",
+        ),
+        pytest.param(
+            _planned_name_as_a_file,
+            2,
+            "shards/s01 is no part of the plan",
+            id="planned-name-as-a-file",
+        ),
     ],
 )
 def test_the_merge_step_passes_every_refusal_on_as_a_failure(change, parts, words, finished, tmp_path):

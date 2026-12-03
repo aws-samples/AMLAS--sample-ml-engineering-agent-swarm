@@ -28,6 +28,9 @@ PARTS_TOOL = ["uv", "run", "--frozen", "--no-sync", "python", "scripts/ci_shard/
 MODULE_PYTEST = ["python", "-m", "pytest", "-q", "tests"]
 
 
+UV_INSTALL = "python -m pip install --no-cache-dir uv==0.13.4"
+
+
 def _job(name):
     return yaml.safe_load(WORKFLOW.read_text())["jobs"][name]
 
@@ -49,6 +52,8 @@ def test_release_provisions_the_declared_full_test_extras_and_node(name):
     extras = {tokens[i + 1] for i, token in enumerate(tokens) if token == "--extra"}
     assert {"dev", "security", "cdk", "agents", "runtime-cpu"} <= extras
     assert "--frozen" in tokens
+    assert UV_INSTALL in commands, "the job installs the pinned uv itself"
+    assert commands.index(UV_INSTALL) < commands.index(sync), "uv is installed before the uv sync step"
     if name not in TEST_JOBS:
         return
     steps = _job(name)["steps"]
@@ -57,6 +62,28 @@ def test_release_provisions_the_declared_full_test_extras_and_node(name):
     assert re.fullmatch(r"actions/setup-node@[a-f0-9]{40}", node["uses"])
     assert str(node["with"]["node-version"]) == "22"
     assert steps.index(node) < next(i for i, step in enumerate(steps) if step.get("run") == sync)
+
+
+@pytest.mark.parametrize("name", [*TEST_JOBS, "verify"])
+def test_each_uv_install_step_is_checked_by_itself(name, tmp_path, monkeypatch):
+    """A copy of the workflow whose job lost its uv install step must fail the provisioning check of that job."""
+    text = WORKFLOW.read_text()
+    job_start = f"\n  {name}:\n"
+    install = f"      - run: {UV_INSTALL}\n"
+    assert text.count(job_start) == 1, "the real job must be present for the change to mean anything"
+    head, job_text = text.split(job_start, 1)
+    assert install in job_text, "the real install step must be present for the change to mean anything"
+    copy = tmp_path / "public-release.yml"
+    monkeypatch.setitem(globals(), "WORKFLOW", copy)
+    copy.write_text(text)
+    test_release_provisions_the_declared_full_test_extras_and_node(name)
+    changed = head + job_start + job_text.replace(install, "", 1)
+    jobs, changed_jobs = yaml.safe_load(text)["jobs"], yaml.safe_load(changed)["jobs"]
+    assert [job for job in jobs if jobs[job] != changed_jobs[job]] == [name], "only this job changed"
+    assert len(changed_jobs[name]["steps"]) == len(jobs[name]["steps"]) - 1
+    copy.write_text(changed)
+    with pytest.raises(AssertionError):
+        test_release_provisions_the_declared_full_test_extras_and_node(name)
 
 
 @pytest.mark.parametrize("name", [*TEST_JOBS, "verify"])
@@ -385,6 +412,12 @@ GITLAB_MERGE_STEP = "python scripts/ci_shard/hosted_parts.py merge --parts 8 --r
 # of set-up plus 39 s for its two later checks.
 GITLAB_TEST_JOB_STEPS = {"test-plan": GITLAB_PLAN_STEP, "test-part": GITLAB_PART_STEP}
 GITLAB_LIMITS = {"test-plan": "10 minutes", "test-part": "100 minutes", "verify": "10 minutes"}
+GITLAB_PART_RULES = [
+    {"if": '$CI_COMMIT_BRANCH == "mirror/github-main"', "when": "never"},
+    {"if": r"$CI_COMMIT_BRANCH =~ /^release\/[0-9]+\.[0-9]+-sync$/", "when": "never"},
+    {"if": "$CI_COMMIT_BRANCH"},
+    {"if": "$CI_COMMIT_TAG"},
+]
 
 
 def test_gitlab_test_jobs_source_the_provisioned_environment_on_a_large_runner():
@@ -411,7 +444,10 @@ def test_gitlab_test_jobs_source_the_provisioned_environment_on_a_large_runner()
         assert job["timeout"] == limit
         assert not job.get("allow_failure", False), "a failing complete cohort must fail the pipeline"
         assert job.get("when", "on_success") == "on_success"
-        assert "rules" not in job and "only" not in job and "except" not in job
+        assert "only" not in job and "except" not in job
+        # The one rule list these jobs may carry: they run in every branch and tag pipeline but those of the two
+        # internal publication branches. tests/test_hosted_test_parts_contract.py evaluates it branch by branch.
+        assert job.get("rules") == GITLAB_PART_RULES, f"{name} keeps the rules of the test parts and no others"
 
 
 @pytest.mark.parametrize("name", ["verify", "test-plan", "test-part"])

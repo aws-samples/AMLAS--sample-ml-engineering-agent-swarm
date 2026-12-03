@@ -19,25 +19,53 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   an original asset that changed. They contain no skip, so the suite's skip count is unchanged. They prove the tools
   against the file formats; they say nothing about a sharded run of the whole suite.
 - 2026-11-29. `test_ci_shard_durations.py` requires `scripts/ci_shard/shard-durations.json` to be the canonical
-  output of the plan tool's durations command and to hold test ids and seconds only. It collects this tree in a
-  child `pytest --collect-only` process and requires the plan for eight parts to put every id into exactly one
-  non-empty part, also with one added id that the file does not know. The child collection needs the complete test
-  environment. It contains no skip.
+  output of the plan tool's durations command and to hold test ids and seconds only, with no absolute path other
+  than one in its tuple `NAMED_TEST_DATA_PATHS` of named test-data paths, which holds only `/etc/passwd` (a test id
+  that held one machine's checkout path, a root-level file of it or the checkout root itself would differ on every
+  other machine). It collects this tree in a child `pytest --collect-only` process and requires the plan for eight
+  parts to put every id into exactly one non-empty part, also with one added id that the file does not know. The
+  child collection needs the complete test environment. It contains no skip. (2026-12-03)
 - 2026-11-29. `test_ci_hosted_parts.py` starts `scripts/ci_shard/hosted_parts.py` the way a pipeline step starts
   it, on a small suite in a temporary folder with real `pytest` children. It requires one pinned plan from one
   collection with the run's nonce and another pin for another nonce, the five report files of every part, the same
   output on the step's standard output as in the kept log, no report in the checkout during or after a run, and a
   kept report with exit code 1 for a failing part. It requires exit code 2 and no started test for each refused
   plan or part step. It requires exit code 2 and no merged file for a missing part, another number of parts, a
-  report built on another plan, an id that ran twice, an id outside the plan, an id that did not run and a plan
-  that differs from its pin. It contains no skip.
+  report built on another plan, an id that ran twice, an id outside the plan, an id that did not run, a plan
+  that differs from its pin, a part folder beyond the planned parts, a stray file under `shards/`, and a planned
+  part name `s01` that is a symlink to a copy of its folder or a file, with `s01` in the message. It contains
+  no skip. (2026-12-03)
 - 2026-11-29. `test_hosted_test_parts_contract.py` reads both pipeline files. It requires the same three steps of
   `scripts/ci_shard/hosted_parts.py` with the same options on both hosts, the unchanged module-pytest command after
   `--`, one number of parts in the plan step, the matrix and the merge step of each file, and the same number in
   both files. It requires every part index once, a closing job `verify` that needs the plan job and every part
-  job, reports that are kept after a failure, the plan outside the checkout while the tests run, later GitLab
-  stages that still wait for the whole `verify` stage, and a commit id on every action of the public workflow.
-  Nineteen changed copies of the two files show that each requirement is checked by itself.
+  job, reports that are kept after a failure, the plan outside the checkout while the tests run, and a commit id
+  on every action of the public workflow. It requires the merge step of the public `verify` job before each of its
+  later checks: governance scan, `ruff check`, `bandit`, `pip-audit`, `audit_pin_sets.py`, `detect-secrets-hook` and
+  the SBOM. It reads every job of `.gitlab-ci.yml` by its stage, requires at least one job in each of the stages
+  `security` and `synchronize`, and requires that none of them has `needs`, so each still waits for the whole
+  `verify` stage. Twenty-one changed copies of the two files show that each requirement is checked by itself.
+  It evaluates the `rules` of every GitLab job for the branches `main`, `release/0.17`, `release/next016-parts`,
+  `feature-x`, `mirror/github-main`, `release/0.16-sync` and `release/0.17-sync`, a tag and a merge request, the
+  first matching rule deciding as on GitLab, and requires every job on `main`, every job but `sync-main` on the
+  other branches and tags, no `test-plan`, `test-part` or `verify` on the three publication branches, no job in a
+  merge request pipeline, every need of a running job in the same pipeline and no `workflow:` block. Its rule
+  reader takes only the `if:` and `when: never` forms the file uses and fails on any other form. Eleven changed
+  copies, among them a rule that also skips the parts on `release/0.17` and one that skips them on `main`, show
+  that each rule is checked. (2026-12-02)
+- 2026-12-02. After each test's teardown, `conftest.py` binds a module-level `from X import name` copy in
+  an `amlas` module first imported during that test to the current `X.name` when the copy held a patched `X.name` that
+  monkeypatch has since restored. It skips `sys.modules` entries that are not module objects. The set of module names
+  that it takes at each test's setup is released when that test's teardown ends, so a finished test, which pytest keeps
+  in `session.items` until the session ends, holds no snapshot. In `test_normal_fresh_task_loader_conformance.py`,
+  `normal_sft_cold_fixture.setup` patches `model_weight_manifest.expected_model_weight_manifest`, and the warm-model
+  helpers of the same test first import `model_campaign`, `model_campaign_binding`, `model_public_fetch` and
+  `data_eng.model_weight_acquisition`; their copies made `test_normal_model_campaign_flow.py` refuse when it ran after
+  the loader file in one process.
+  `test_patched_import_copies.py` runs that sequence in a child pytest process with a copy of `conftest.py`, and once
+  without it as a control that must fail. In two more child runs with a copy of `conftest.py`, it requires that a
+  finished test's stash no longer holds the snapshot and that an object that is not a module, placed in `sys.modules`
+  under an `amlas` name, does not stop fixture teardown. It contains no skip.
 
 - `test_qwen_sft_bounded_status.py` exercises the registered read-only SFT tool
   with an actual typed store and a declared already-verified observation. The real
@@ -234,6 +262,19 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   parsing; all164 official prompt/oracle pins, field schema and order must match.
   CASE publication retains the original source/revision/license/producer envelope;
   generic synthetic codec fixtures remain separate.
+  [Added 2026-12-02] `setup` builds the CommitPack training source with `SOURCE_ROWS` rows for the model's
+  `original_recipe_id`: 200 for `fit_v1` (the `fit-only` script) and 2,000 for `full_v1` (every other script).
+  The guard of `publish_preparation` requires at least `MINIMUM_TRAIN_ROWS` train rows: 80 for `fit_v1` (the unique
+  training rows of the stand-in fit output) and 1,000 for `full_v1` (the recipe's floor). A recipe missing from
+  either table fails with a `KeyError`.
+- [Added 2026-12-02] `test_normal_sft_cold_fixture_source_size.py` counts the `commitpack_row` calls of
+  `normal_sft_cold_fixture.setup` for each named variant. A sentinel replaces `official_case_data` and stops `setup`
+  right after the source is built, and the half-started `normal_work` generator is then closed. It requires 200
+  rows for `fit-only` and 2,000 for `""`, `repeat-same`, `repeat-different`, `spec-first` and `mixed-sft-other-gen`,
+  and needs neither the evaluation file nor `AMLAS_TEST_HUMANEVAL_PARQUET`. A second test runs the real
+  `publish_preparation` replay on the source of each recipe with an empty exclusion policy. The first object write
+  raises a sentinel right after the train-row guard, so the guard is shown to admit both sources. It proves the
+  source size and the guard only, not a training job or the time of a heavy case. It contains no skip.
 - `test_normal_pair_content_contract.py` runs the actual CASE/GEN publishers,
   canonical spec/ref binding and managed/candidate/whole-pair validators with328
   candidate checks and no SDK/native or candidate/oracle execution. Compatibility
@@ -606,6 +647,7 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   Live SDK messages compared with stored, expected or another run's messages use `_record_messages(live)`.
   These comparisons still fail when role, content, metadata, order or count differs.
   `normal_sft_cold_fixture.py` stays byte-identical because its checksum is pinned.
+  [Added 2026-12-02] The pin was renewed for the training-source size per recipe (`SOURCE_ROWS`, `MINIMUM_TRAIN_ROWS`).
   Tests that read its `state.prefix` convert it at their own comparison line.
   The agent builder gives the SDK a new dictionary per message.
   Caller history dictionaries stay as built on strands-agents 1.65.0 and 1.42.0.
@@ -907,6 +949,32 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   resume requests answer to other tests.
   The no-trace expectation follows the installed SDK. The fixture covers scripted runs only.
   It proves nothing about a deployed run.
+
+- [Added 2026-12-02; changed 2026-12-03] `test_guardrail_answer_assessment.py` sits beside
+  `test_held_report_guardrail_assessment.py`: it pins the same `guardrail_assessment` for a final answer instead of
+  a held turn, with that module's recorded trace shapes (`RECORDED_UNSTOPPED`, `ONLY_DETAILS_AND_METRICS`).
+  Prompt runs with the guardrail on and the trace mode left at its default. The product builds its own
+  `BedrockModel` over the module's own `BedrockRuntime` client: the strict `ApplyGuardrail` fixture of
+  `test_input_admission_owned_transport.py` plus a replayed model stream, as in
+  `test_bedrock_guardrail_stop_without_trace.py`.
+  Sent: `ApplyGuardrail` with `source` `INPUT` gets the prompt and the tool result, one text each
+  (`input_admission.py:421-427`, `tool_binding_backend.py:2922,2019-2021`), never the answer
+  (`tool_binding_backend.py:3050`), the system prompt (`tool_binding_backend.py:2197`), a tool definition or the
+  model's tool-call argument. Every model call of the run's agent carries `guardrailConfig` with the trace
+  `enabled` and no `guardContent` (`_build.py:426`, `config/guardrails.py:78-92`).
+  Stored: the capture of the turn's traces (`tool_binding_backend.py:2988-2997,3053`, `engine.py:1419-1421`).
+  The recorded trace of a call that was not stopped gives `unavailable`, `UNKNOWN` and no records
+  (`guardrail_assessment.py:314`), and so does a trace without a `guardrail` object (`:129-130`). An assessment
+  inside the `guardrail` object in a form that cannot be read gives `invalid` and keeps the records of the turn's
+  other traces. A masked entity in the answer, in the recorded form, gives one `OUTPUT` record with `partial` and
+  `UNKNOWN` (`guardrail_assessment.py:215-219`).
+  The trace `disabled` gives no key. A later chat turn carries an earlier message's text and tool summary, no
+  `toolUse` (`engine.py:1806-1819`); a restore sends each tool-call argument (`tool_binding_backend.py:276-283`).
+  One case reads the stored report through the runtime entry and a durable run record. It fails when the answer
+  goes through the input check or when a capture without records is not `unavailable`. One more case requires the
+  README paragraph "Does the guardrail check the model's answer." between "What the input check reads" and "Size
+  limits", with the claims these cases pin; it builds the stored-form claims from the pinned values. The fixture
+  covers scripted runs only. It proves nothing about a deployed run.
 
 - [Added 2026-11-21] `test_input_admission_unencodable_text.py` uses scripted chat turns.
   It requires a hold for unencodable tool text, tool JSON, history text, or prompt text with a guard bound.
@@ -1240,10 +1308,10 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The fixture proves nothing about what a deployed guardrail detects or about text that the
   service has already masked.
 
-- [Added 2026-11-23] `test_normal_resumed_run_held.py` covers a guardrail stop in the worker that resumed a run after
-  fine-tuning. The full-run cases use the runtime entry, the full scripted fixture, and a durable run record. The
-  first worker ends while its fine-tuning job runs. A replacement resumes the run. A stub client replays one
-  guardrail stop through the SDK's real `BedrockModel`.
+- [Added 2026-11-23; changed 2026-12-02] `test_normal_resumed_run_held.py` covers a guardrail stop in the worker
+  that resumed a run after fine-tuning. The full-run cases use the runtime entry, the full scripted fixture, and a
+  durable run record. The first worker ends while its fine-tuning job runs. A replacement resumes the run. A stub
+  client replays one guardrail stop through the SDK's real `BedrockModel`.
   The tests cover the held end with no trace, with a trace that names a blocked policy, and with a trace of the
   shape that one stopped call of the model service returned. Only the two cases with a trace include
   `guardrail_assessment`. The tests require a `run_completed` event with status
@@ -1267,8 +1335,8 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The case requires the held report and `resumed_report_checkpoint_ref`. It requires the hold line
   `AMLAS_INPUT_HOLD phase=before_model_qualification reason=callback_refused`. It requires no model call, no
   guardrail request, and no new job. The case covers the rule that every hold set by a backend callback inside
-  a call that raises takes the held end if no fence refuses. Without the held end, the case fails because the
-  resume answers `failed`.
+  a call that raises takes the held end if no fence refuses, or if a hold was set before the first fence that
+  refused. Without the held end, the case fails because the resume answers `failed`.
   Each check case requires `resume_state` `failed`, no resumed report pointer, and no held response. Four cases
   replace the backend, `Agent`, claim, or snapshot during the stopped call. Other cases change the system prompt,
   remove approval, change the continuation token or status in the run record, or change that record between the two
@@ -1277,28 +1345,32 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   resume memory answers `restoring`, then `failed`.
   The tests on the declared continuation in `test_recovery_notice.py` do not use the runtime entry.
   They check this order: qualification, held turn, response, recovery record, qualification.
-  They require the error text `normal completion invocation refused or unresolved` for both fence refusals and
-  for a failure without a hold. One fence refuses with a changed prompt and no hold. The other refuses after a
-  callback sets a hold without raising. The held-end checks can raise another `ValueError`. A bare `ValueError`
-  cannot distinguish the closed error from those refusals. A second run does not see the first run's hold.
+  They require the error text `normal completion invocation refused or unresolved` for the changed-prompt fence
+  refusal and for a failure without a hold. That fence refuses with a changed prompt and no hold and keeps the
+  closed error. A fence refusal after a callback sets a hold before it without raising returns the held turn: the
+  same order after the hold, the held text and the runtime recovery record, no model call, and the hold still set.
+  The held-end checks can raise another `ValueError`. A bare `ValueError` cannot distinguish the closed error from
+  those refusals. A second run does not see the first run's hold.
   One control sets a hold in a callback and lets the call return normally. The first check on the normal path
   refuses with `normal continuation lifetime or admission changed`. No held turn is built. Another control
   requires an interrupt outside `Exception` to pass through unchanged when raised with a hold set.
   Without the held end, both held-report cases, the case with the recorded shape, the tool-cycle case, and the
   case with the backend check fail.
-  The call-order test and the case with the record change between checks also fail. The other check tests and
-  the controls pass. Each check test fails in a copy with only its check removed.
-  The failure control fails in a copy without the hold term. Both fence cases fail in a copy without the fence
-  term and in a copy without the fence mark. The normal-return control fails in a copy that also takes the held
-  end after a normal return. The interrupt control fails in a copy whose call handler catches `BaseException`.
+  The call-order test, the fence case after a hold and the case with the record change between checks also fail. The
+  other check tests and the controls pass. Each check test fails in a copy with only its check removed.
+  The failure control fails in a copy without the hold term. The changed-prompt fence case fails in a copy without
+  the fence term and in a copy without the fence mark: each raises `normal continuation lifetime changed` in place
+  of the closed error. The fence case after a hold fails in a copy without the `fence_hold` term of the held end,
+  with the closed error. The normal-return control fails in a copy that also takes the held end after a normal
+  return. The interrupt control fails in a copy whose call handler catches `BaseException`.
   Keep one test per check and one control per condition.
   The no-trace expectation follows the installed SDK version, as in `test_bedrock_guardrail_stop_without_trace.py`.
   The full-run cases need the full scripted fixture. It covers scripted runs only. It proves nothing about a deployed
   run.
 
-- [Added 2026-11-27; changed 2026-11-28] `test_normal_resumed_run_error_end.py` covers the error end of a resumed
-  run in 180 cases.
-  Forty-three cases use the runtime entry, the full scripted fixture and a durable run record. A model call fails on
+- [Added 2026-11-27; changed 2026-12-02] `test_normal_resumed_run_error_end.py` covers the error end of a
+  resumed run in 221 collected cases.
+  The cases through the runtime entry use the full scripted fixture and a durable run record. A model call fails on
   the first call of the replacement worker. Another fails after a tool cycle. A fence refuses the first model call
   after one failed qualification that no hold preceded: the model is not asked, and the run ends with the report.
   One transient model error heals on
@@ -1319,22 +1391,32 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   `failed` and no report: backend, `Agent`, claim, snapshot, system prompt, approval and continuation token. One
   case refuses the report retention. An error before the start write stores nothing, and the next resume continues
   the run. Three restore cases cover a refusal, a transient error that is retried in the same request, and an
-  input hold that reads `restore_held`. Three more controls end with `failed` and store no report of the
-  resumed run; none asks the model or submits a job. In the first, a callback sets the input hold before the
-  fence of the first model call, and the fence refuses. In the second, another worker wins the start write
-  first, and the record keeps that worker's token. In the third, a worker without resume memory finds that
+  input hold that reads `restore_held`. Two cases set the input hold before a fence of the continuation, and the
+  fence of the same event refuses: a callback before the fence of the first model call, and the backend's
+  before-tool check, whose SFT capture refuses at the first tool call, so it holds and cancels the tool. Each
+  wraps every fence to record its event, the hold it saw and its outcome, and requires that the hold preceded the
+  refusing fence. Both end with the held report: action `input_admission_held`, the held text with the sentence
+  about earlier actions, the runtime recovery record, the stored report that `get_prompt_report` returns, a status
+  with `run_state` `ended` and `ended_action` `input_admission_held`, a later resume `completed`, no model call
+  after the hold and no new job. The guard case runs the same two sequences while the run record names another
+  worker's invocation: `failed`, no report. Two more cases set the hold before the fence of the first model call
+  and close the warm state, a term of the bound research binding qualification, at the hold; that qualification
+  refuses on the hold first. While the run record names this worker's invocation the run ends with the held
+  report, and while it names another worker's invocation it ends `failed` with no report. The first fails on a
+  copy of the source without the `fence_hold` term of the held end. Two more controls end with `failed` and store no
+  report of the resumed run; none asks the model or submits a job. In the first, another worker wins the start write
+  first, and the record keeps that worker's token. In the second, a worker without resume memory finds that
   another worker started the invocation and that no report exists: it answers `restoring`, then `failed` at
-  `snapshot_load`, and writes nothing. Each of the three fails in a changed copy of the source: one whose fence
-  always records that no hold preceded it, one that builds the report although the engine refuses the end, and
-  one that writes the report when the completion claim is refused.
+  `snapshot_load`, and writes nothing. Each of the two fails in a changed copy of the source: one that builds the
+  report although the engine refuses the end, and one that writes the report when the completion claim is refused.
   Twenty-one cases check the engine alone. Twenty use the declared continuation of `test_recovery_notice.py`
   through `declared_continuation` of `test_normal_resumed_run_held.py`, and one reads the source of the function.
   They require the order qualification, response, runtime recovery record,
   qualification. A returned end spends the kept facts. A refused end can be asked again. A fence refusal that no
   hold preceded takes the error end. Eight ends leave nothing to take: no invocation, a returned response, the
-  held end, a held end whose check refuses, a hold seen after the return, a fence refusal after a hold, an
-  interrupt outside `Exception` and a refusal before the start write. Seven checks each refuse. A response that
-  is not a `ChatResponse` raises `TypeError`. A second call on the same engine is refused before the start write
+  held end, a held end whose check refuses, a hold seen after the return, a fence refusal after a hold (it returns
+  the held end), an interrupt outside `Exception` and a refusal before the start write. Seven checks each refuse.
+  A response that is not a `ChatResponse` raises `TypeError`. A second call on the same engine is refused before the start write
   and drops the facts that the first call kept, so the engine has no end to take. The source check requires
   `fence` to store its reading of the hold inside its `with backend._input_lock:` block.
   Thirty-three cases check the report builder and the resume body alone. They pin the exact message and data. Nine
@@ -1615,6 +1697,16 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   The tests cover only the text and the once-per-process switch, without building a chat engine
   or forcing the `strands` import to fail.
 
+- [Added 2026-12-02] `test_offline_health.py` replaces `boto3.Session` with a recording stub (synthetic
+  STS answer `acct-synthetic`) and drives `check_aws_health`, the real `SystemHealthWidget._run_health_check`
+  worker in a running Textual app (mount and `refresh_health`), `ChatEngine._cmd_health` and `amlas config health`
+  (text and `--json`, through `CliRunner`). Offline cases run once with `AMLAS_OFFLINE=1` and once with
+  `AMLAS_BACKENDS_OFFLINE=1`, each with and without a bucket, also with STS raising `NoCredentialsError`: no `s3`
+  client, no `list_buckets` or `head_bucket`, S3 shown as disabled. Online cases (flags unset and both `0`) pin
+  today's calls, every status-bar S3 line, the `/health` message and the CLI text and JSON. Flag tests compare the
+  offline answer with `registry._running_offline()` for nine values of each flag. The Bedrock result is the same
+  whether the stub's S3 calls fail or succeed. No test reaches AWS.
+
 - [Added 2026-11-17] The `native` fixture of `tests/test_coding_case_native.py` changes `SOURCE_SHA256` and `SOURCE_BYTES` in `amlas.data_eng.coding_case_profile` for one test. `amlas.arbiter.coding` and `amlas.evaluation.coding_pair` copy `SOURCE_SHA256` when they are first imported. When that first import happened during a test that used the fixture, the module kept the changed hash for the rest of the process and refused a later coding report: `tests/test_case_unknown_observation_budget.py` or `tests/test_runtime_case_prep_continuation.py` followed by `tests/test_normal_late_resume_after_finished_run.py` failed in one process. The whole suite passed because other test modules import both modules at collection. The fixture now imports both modules before it changes the profile. The assertions and product are unchanged. A fixture that changes a module constant first imports the product modules that copy that constant at import.
 
 - Warm multi-producer regressions require genuine registered SDK target submission,
@@ -1791,11 +1883,11 @@ Inherits [../AGENTS.md](../AGENTS.md); this document owns the files directly in 
   route. Ordinary fake API responses grant no deployed runtime, durable session,
   async task health, training or quality evidence.
 
-- `test_qwen_cpu_ci_provisioning.py` requires the jobs `test-plan` and `test-part` of both real CI paths to provision the dedicated hashed CPU closure and exact five metadata pins before they start pytest, plus a strict CPU dependency audit. It retains corrupt-byte/destination refusal and CPU-only/no-CUDA checks; actual tokenizer/TinyQwen/PEFT cases remain required rather than skipped.
+- `test_qwen_cpu_ci_provisioning.py` requires the jobs `test-plan` and `test-part` of both real CI paths to provision the dedicated hashed CPU closure and exact five metadata pins before they start pytest, plus a strict CPU dependency audit. It retains corrupt-byte/destination refusal and CPU-only/no-CUDA checks. With a stand-in fetch and an injected pause, so no test sleeps or opens a connection, it requires a second attempt after a failed first fetch with no byte of the failed attempt kept, three attempts and then `MetadataFetchError` naming three attempts with no partial file for a retried `PublicFetchError`, `URLError`, `HTTPException` (as `IncompleteRead`, which is no `OSError`) and `OSError` (the `URLError` case cannot fail on its own, because `URLError` is an `OSError`), and three attempts each for HTTP 503, `binary response was truncated` and a deadline. HTTP 404 and `binary response exceeds its byte budget` are tried once with no pause and raise the original error unchanged with no partial file. It requires one attempt and no partial file for an error outside those classes, no partial file when the close of the file fails, a next attempt when the partial file is already gone, the original error and no further attempt when its removal fails, and one attempt only for a size or SHA256 mismatch. It requires the retry statuses to equal `_RETRY_STATUS` of `scripts/qwen_cpu_test_case_file.py`, and reads `src/amlas/tools/research/public_fetch.py` as text to require every message fragment named by `_retried_fetch_error` there, so a change to that wording fails; actual tokenizer/TinyQwen/PEFT cases remain required rather than skipped. (2026-12-03)
 
 - `test_audit_pin_sets.py` runs `scripts/audit_pin_sets.py` as a subprocess on a generated tree with an offline stand-in. It writes the stand-in as a `pip_audit` package in its temporary folder and puts that folder on `PYTHONPATH` for the script. It requires the script to refuse `--pip-audit` with a usage error and exit code 2 before running anything. It requires exit code 2 for `--root --help`, with `usage:` and `argument --root: expected one argument` on standard error, empty standard output, and no start of the check tool. It requires every tool start to use the test's interpreter, `-P`, `-m`, `pip_audit`, the fixed options, and the requirements and report files for that round in the script's own temporary directory. It puts a `pip_audit` package in the working folder and requires that it does not run, that all four rounds use the stand-in named in `PYTHONPATH`, that each start includes `-P`, and that the reported row still makes the script exit with code 1. It checks all three sets and their fixed options. It covers clean reports, unaccepted rows, ID and alias matches, inclusive expiry, and rejection of expired, unmatched, incomplete, or wrong-scope entries. It covers tool version mismatches and three tool errors. It sets `TMPDIR` for the script's process to a temporary directory below the test's own temporary folder, so the test file also passes where the system temp folder is absent or read-only. It requires exit code 1 when the tool writes a complete report with no rows and exits with code 1 or with a code other than 0 or 1, a report leaves out a pin, the tool reports a pin as skipped, a tool file names no version or is absent, or a requirement has no lowest version. A single-set run leaves other sets' entries alone. It checks the shipped file's empty state and format and the repository's shared uv version. It runs without skips.
 
-- `test_github_workflow_contract.py` requires `uv run --frozen --no-sync python scripts/audit_pin_sets.py` exactly once in the GitLab `pip-audit` job script. It requires the same line exactly once as a step in the GitHub `verify` job. It applies the provisioning, temp-directory and module-pytest requirements to the jobs `test-plan` and `test-part`, which hand the unchanged module-pytest command to `scripts/ci_shard/hosted_parts.py`, and requires the later checks in `verify` after the merge step. It requires limits of 10, 60, 10 and 30 minutes for `test-plan`, `test-part`, `verify` and `processing-bootstrap` on GitHub and of 10 minutes, 100 minutes and 10 minutes for the three test jobs on GitLab, none of which may fail without failing the pipeline. It allows one conditional step, the report upload that ends `test-part`, with the condition `${{ !cancelled() }}`; fourteen changed copies of the workflow text show that every other condition and every `continue-on-error` is noticed. It runs the fetch step of `processing-bootstrap` with `bash -e` and a stand-in `docker` and checks that the pulls use `linux/amd64` and run in order, with a second pull only if the first fails. It checks that success passes on the reference that was pulled and that two refusals pass on nothing, fail the step, and end with a line saying no source delivered the image. It also checks that each container step runs the supplied reference once when the variable is set and fails without starting a container when it is unset. Nine changed copies of the workflow text show that each part is checked.
+- `test_github_workflow_contract.py` requires `uv run --frozen --no-sync python scripts/audit_pin_sets.py` exactly once in the GitLab `pip-audit` job script. It requires the same line exactly once as a step in the GitHub `verify` job. It applies the provisioning, temp-directory and module-pytest requirements to the jobs `test-plan` and `test-part`, which hand the unchanged module-pytest command to `scripts/ci_shard/hosted_parts.py`. It requires `python -m pip install --no-cache-dir uv==0.13.4` before the `uv sync` step in each of `test-plan`, `test-part` and `verify` of the public workflow; three changed copies, each without the install step of one job, show that each job is checked. It requires the later checks of the public `verify` job to be present and, in the GitLab `verify` job, the governance scan and `ruff check` after the merge step. It requires limits of 10, 60, 10 and 30 minutes for `test-plan`, `test-part`, `verify` and `processing-bootstrap` on GitHub and of 10 minutes, 100 minutes and 10 minutes for the three test jobs on GitLab, none of which may fail without failing the pipeline, and requires those three GitLab jobs to carry exactly the shared `rules` list of the test parts and no `only` or `except`. It allows one conditional step, the report upload that ends `test-part`, with the condition `${{ !cancelled() }}`; fourteen changed copies of the workflow text show that every other condition and every `continue-on-error` is noticed. It runs the fetch step of `processing-bootstrap` with `bash -e` and a stand-in `docker` and checks that the pulls use `linux/amd64` and run in order, with a second pull only if the first fails. It checks that success passes on the reference that was pulled and that two refusals pass on nothing, fail the step, and end with a line saying no source delivered the image. It also checks that each container step runs the supplied reference once when the variable is set and fails without starting a container when it is unset. Nine changed copies of the workflow text show that each part is checked. (2026-12-02)
 
 - Governance regressions distinguish exact reviewed public model commits from
   numeric fragments, altered tokens and separately retained private identifiers.
@@ -2501,13 +2593,20 @@ validate/save/private planning bind and legacy tabular contracts remain intact.
   create call is made, every observation is `UNKNOWN` until the product's cap for unresolved observations (the test
   steps that clock), and the run ends with one `input_admission_held` report without generation or evaluation. In that
   case every object under the fine-tuning job's output path must still be present with the same key, version and
-  bytes. When an unclear reload create can be settled, that case becomes the recovery test. The test compares the one
-  new report object with the pointer by key, version and the digest of its bytes. In all three cases the final message
-  must end with the run's runtime recovery record, with the record's heading appearing once and the worker's own text
-  before it. In the two finishing cases the final text must also stand before the record. The last line must name the
-  started run row's operation digest, SDK snapshot digest and task checkpoint digest and end with the task checkpoint
-  digest. Component evidence only: no session limit of a hosting service, deployed wake function, real model or real
-  job is shown.
+  bytes. That held report must carry, right after the held sentence and before the runtime recovery record, the one
+  fixed cause sentence that names the reload job and the fine-tuning job and no other identifier, and
+  `get_prompt_run_status` must then answer `run_state` `ended` with `ended_action` `input_admission_held`.
+  `test_held_report_names_a_reload_that_has_a_create_attempt_and_no_job` needs no evaluation file: it closes the
+  product's wait on hand-built pending reloads and requires that sentence only for a reload record in
+  `CREATE_ATTEMPTED` without a submission, and the existing held text byte for byte for every other hold, every
+  other operation kind, a later turn, a record that cannot be read and a name that is not a plain job name. When an
+  unclear reload create can be settled, that case becomes the recovery test. The test compares the one new report
+  object with the pointer by key, version and the digest of its bytes. In all three cases the final message must end
+  with the run's runtime recovery record, with the record's heading appearing once and the worker's own text before
+  it. In the two finishing cases the final text must also stand before the record. The last line must name the started
+  run row's operation digest, SDK snapshot digest and task checkpoint digest and end with the task checkpoint digest.
+  Component evidence only: no session limit of a hosting service, deployed wake function, real model or real job is
+  shown.
 - 2026-11-27. `test_normal_continuation_loss_windows.py` has three more tests of refused resumes; its two earlier
   tests are unchanged. The first is refused at the claim on a row whose continuation is `invoking`, in two cases: the
   first process is still at work and no report exists, and the first process has finished and its report is stored.
@@ -2530,6 +2629,18 @@ validate/save/private planning bind and legacy tabular contracts remain intact.
   row and its report is the one read back. The first two of these tests use fresh processes through the existing
   `child` modes. The third uses this file's own entry point for the child process. Component evidence only: two live
   processes on one store and a deployed runtime are not shown.
+- [Added 2026-12-03] `test_loss_inside_the_continuation_is_not_recovered_and_repeats_no_effect` in
+  `test_normal_continuation_loss_windows.py` also pins what a user sees when the second worker is lost after it
+  recorded the start of its continuation, the fine-tuning job has completed and no report is stored. A fresh process
+  that sends only `get_prompt_run_status` and `get_prompt_report` through this file's own entry point must read the
+  whole status answer `available` with `progress.state` `continuation_invoking`, `progress.status` `Completed`,
+  `progress.report` `none` and no `run_state`, built with `job_ended` of `normal_run_status_answers.py`, and the
+  report answer `unavailable` with `found` false. The later resume must answer `restoring` then `failed` at
+  `snapshot_load`, load no snapshot, call no model, create or stop no job and leave every row and stored object as
+  they were; a second reading process afterwards must read the same two answers, and neither reading process changes
+  a row or a stored object. The assertion that the limitation is closed stays: when a recovery is built, this test
+  becomes the recovery test and these answers change with it. Component evidence only: no deployed runtime, hosting
+  session limit or real job is shown.
 - 2026-11-27. `test_normal_wake_linkage_run_row_fields.py` guards the fields of the run row against the wake
   function's linkage with three DATA tests on made-up rows. The loader reads each row from a one-row stand-in table.
   The tests use no job or worker. The tests check both places that enforce the closed set of run-row fields in
@@ -2744,9 +2855,10 @@ Use the root verification contract and the owning regressions for changed behavi
 - [Added 2026-11-11, reload and generation lists changed] The list tests pin the lists of 2026-11-11: reload ml.g6e.12xlarge alone, generation ml.g6e.16xlarge, 4xlarge, 8xlarge in this order. `test_capacity_preference_lists.py`: `OTHER_LISTS` keeps every list it refused before by its value and adds the two lists of 2026-11-10 and four variants of the new ones (19 lists); `test_one_type_reload_is_sent_as_a_one_entry_preference_list` pins the reload request shape (one-entry `InstancePreferences`, no `InstanceType`, valid for CreateTrainingJob in the installed SDK) and the SDK model's `InstancePreferenceList` bounds 1 to 5, so an SDK that no longer allows one entry turns the test red; `test_one_entry_reload_is_created_recorded_restored_and_read_back` drives the ordinary reload through the durable store, restores its record without a create, and reads `SelectedInstanceType=ml.g6e.12xlarge` and `SelectedInstanceCount=1` in `status()` (detail and raw description) and in `artifacts()` for the created and the restored handle while the job is InProgress; `test_every_interleaving_of_reload_and_base_then_tuned_is_created_or_submitted_again` (24 cases: either order, each generation type as the base job's type, base ended or running, reload ended or running) requires over `Account` and `QuotaNative` that the reload and the base generation are each created once, and that the tuned generation is created at once after base ended or refused naming base's type and created by the same call after base ends. The base job of the strict fakes now holds ml.g6e.16xlarge (the first listed type), so the expected type changed from 4xlarge to 16xlarge in `test_capacity_rejection_read.py`, `test_generation_capacity_rejection_retry.py` (where a limit message naming ml.g6e.16xlarge is now kept as a listed type; still 18 messages), `test_unmapped_native_state_names_no_selection.py` and `test_managed_generation_product.py`. `test_qwen_sft_reload_resources.py::test_reordered_preference_snapshot_cannot_restore` keeps its id: a one-entry list has no second order, so it now refuses seven changed lists (the earlier two-type list in both orders, the pinned type twice, a second type before and after it, another single type, an empty list). `test_sft_instance_preferences.py` adds the readback of every generation type and of the one-entry reload list (12xlarge reads back, four other selected types refuse), replaces the refused selection 16xlarge for generation by 24xlarge and adds four refused lists to the bounds test. Test ids replaced or added here are new; no earlier test id is removed. No native job runs.
 - [Added 2026-11-10] `test_qwen_sft_backend.described_resource_config` is the one place the strict fakes describe a preference-list ResourceConfig: SelectedInstanceType is the first listed type and SelectedInstanceCount the InstanceCount, as in `fixtures/sagemaker_instance_preference_readback_real.json`. `Native`, `normal_sft_cold_fixture.py` and the describe stand-ins of `test_runtime_sft_reload_originals.py`, `test_runtime_generation_originals.py`, `test_input_admission_initial_producer_ack.py` and `test_other_producer_immutable_rejection.py` use it.
 - `test_paired_coding_real_path.py` rebuilds the shapes of the real pair job of 2026-11-10 over the strict native fakes of `test_paired_coding_backend.py`: the deployment's own tags beside the three ownership tags (accepted in any live order), ten foreign or drifted tag sets that must refuse with no S3 read, a manifest stream that must be closed before any record read, the real volume of 12,786 records at the measured 0.0338 s per S3 call (2,160 s, more than the old fixed 600 s), a far slower pass that must still stop at its deadline, and a manifest replaced during the record pass. No native job runs.
-- `test_paired_resolved_spec_binding.py` runs the pair's own `validate_pair_artifacts` on actual managed case bytes and two published generation arms: both sides bound to the resolved spec pass; generation bound to the unresolved spec refuses at the generation-binding guard, an unresolved pair spec at the case-manifest guard, and non-canonical resolved bytes at the canonical-bytes guard. Over the normal stores, generation refuses the unresolved reference and binds the resolved digest, and `submit_coding_pair` hands the pair the same resolved bytes and digest. It also passes on the source before it was added: the normal path has no unresolved-spec defect; the one seen on 2026-11-10 came from a direct driver outside the normal path.
+- `test_paired_resolved_spec_binding.py` runs the pair's own `validate_pair_artifacts` on actual managed case bytes and two published generation arms: both sides bound to the resolved spec pass; generation bound to the unresolved spec refuses at the generation-binding guard, an unresolved pair spec at the case-manifest guard, and non-canonical resolved bytes at the canonical-bytes guard. Over the normal stores, generation refuses the unresolved reference and binds the resolved digest, and `submit_coding_pair` hands the pair the same resolved bytes and digest. It also passes on the source before it was added: the normal path has no unresolved-spec defect; the one seen on 2026-11-10 came from a direct driver outside the normal path. Five later tests, over the `state` fixture of `test_managed_generation_product.py` and without the evaluation file, pin the spec-digest check and each of the four stacked spec guards on its own; each asserts its guard's exact message, which the partner guard or a later check would replace: the pair validator refuses canonical resolved bytes bound to another digest (a control with the true sha256 passes the spec checks); generation `submit` refuses a reference that was only bound or was resolved for another case, before any source read, and a resolved reference whose CASE_MANIFEST.json or COMMITTED.json version changed; the pair store's `submit` refuses the same two cases at `_verified_resolved_spec`. Each guard can be reached alone, so no guard relies on its partner. On 2026-12-02 each of five product copies, each with one of these five checks removed, made at least one of these tests fail on its guard assertion.
 - `test_sft_instance_preference_readback.py` (added 2026-11-10) drives the SFT `status()` with the recorded ResourceConfig answers of `fixtures/sagemaker_instance_preference_readback_real.json`: the three real preference-list jobs and the fixed-type job read back their native state with the selected values kept in `JobStatus.raw`; both Selected fields absent read RUNNING only in InProgress Starting/Pending; one field alone, an unlisted type, another count, malformed values, reordered, dropped or added preferences, another volume or count, an InstanceType beside the list and a future field refuse; a fixed-type request with any Selected or preference field refuses. No native job runs.
 - [Added 2026-11-10] `test_sft_instance_preference_readback.py` also covers a preference-list job that ended or is stopping before SageMaker selected an instance: with both Selected fields absent, Stopped, Failed and Stopping read STOPPED, FAILED and RUNNING only when `SecondaryStatusTransitions` holds Starting/Pending entries, an optional Stopping entry and the matching terminal entry that equals `SecondaryStatus` (the real shape of a job stopped while Pending). Absent fields after Downloading, Training, Uploading or an unlisted status, a Completed job, a mismatched or repeated terminal entry, malformed transitions and one field alone refuse, and the absent-field rows without transitions still refuse. `normal_sft_cold_fixture.NativeJobs.unselected_training` describes every training job it creates that way (`waiting_description`; carried in the transport as `unselected`), and `test_normal_failed_sft_after_stop_report.py::test_replacement_reports_a_preference_job_that_ended_before_selection` proves the final report for it. `test_normal_durable_registered_reload.py` re-pins the fixture bytes for these `unselected` jobs.
+- [Added 2026-12-02] `test_sft_view_service_defaults.py` drives the SFT `status()` and `restore_original()` over synthetic descriptions of the real shape of a preference-list fine-tune job (the service's top-level names, `EnableSageMakerMetricsTimeSeries` false, `KmsKeyId` empty, `RecordWrapperType` "None", the selected instance) that add `ResourceConfig.UseReservedCapacity` false, which a newer client library describes for a request that never held it: the run's own job reads its native state and the restore is `verified`. A described true and non-boolean values (None, "false", 0, 0.0, empty text, list, mapping) stay in `_native_request_view` with their type and value, `status()` refuses them through the comparison, and the restore with true stays `unresolved`; a recorded false or true is compared as before; a fixed-type request drops only false and keeps its Selected and preference refusals; a future name beside false refuses; a ResourceConfig that is no mapping is returned unchanged and still refuses; a stored ResourceConfig that is no mapping (None, list, text) leaves the described ResourceConfig in the view and `_other_request` answers False without a raise, because the described ResourceConfig has another type than the recorded one; `_other_request` marks no other request for the dropped false, and for a kept value beside a recorded `VolumeSizeInGB` that differs the comparison with the recorded request decides, as for every other kept value (True for a kept true, "false" or 0, False for None). That last test does not depend on the drop: it holds with or without it. Its ARNs use the `ACCOUNT` constant of `test_qwen_sft_backend.py`. No native job runs.
 - [Added 2026-11-11] `test_runtime_training_tag_read.py` replays the SageMaker calls the runtime execution
   role made in the first real normal-path run (`fixtures/sagemaker_training_tag_read_real.json`) against the policy
   the deploy script generates, with a small Allow matcher (action and resource patterns; these statements carry no Deny
@@ -3106,6 +3218,8 @@ bytes. These controlled fixture checks establish no live/native ML claim.
 - `test_normal_durable_registered_reload.py` (re-pinned 2026-11-10 for the marked run-record rechecks, before that
   2026-11-07): the byte pin of
   `normal_run_checkpoint.py` follows the resumed report pointer change, as the earlier edits of that module did.
+  [Added 2026-12-02] The pin of `normal_sft_cold_fixture.py` was renewed for the training-source size per recipe;
+  the pins of `normal_reload_original_completion.py` and `normal_run_checkpoint.py` are unchanged.
 - `test_normal_run_console_silent.py` (added 2026-11-14): the real builder under an active normal-run context, a
   scripted model that writes one sentence before each of two tool calls and then a final answer, and the real runtime
   entry point over strict neutral native ports. Tests named `red` require an empty stdout for the first-turn build,
